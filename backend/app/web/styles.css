@@ -1746,3 +1746,10 @@ body:has(> .menu.legend) .infobtn{color:var(--c-accent)}
   background:var(--c-surface-2,#1a202b);border:1px solid var(--c-border);color:var(--c-text);font-size:13px;font-weight:600;cursor:pointer}
 .cp-also .cp-act .ic{width:16px;height:16px}
 .cp-also .cp-act.done{border-color:var(--accent);color:var(--accent)}
+
+/* action-icon row (Skim, cart, download, playlist, artist, supporters, tag, share, copy,
+   Bandcamp, ⓘ): spread across the full width, each button an equal share */
+.albdrop-head{align-items:stretch}
+.albdrop-head .albdrop-acts,.rowacts.albdrop-acts{display:flex;width:100%;max-width:none;align-self:stretch;justify-content:space-between;
+  gap:0;margin:0;overflow:visible;flex-wrap:nowrap}
+.albdrop-head .albdrop-acts > .iconbtn,.rowacts.albdrop-acts > .iconbtn{flex:1 1 0;min-width:0;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;padding-left:0;padding-right:0}

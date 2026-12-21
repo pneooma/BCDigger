@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- headband -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round"
+        android:pathData="M34,60 L34,54 A20,20 0 0 1 74,54 L74,60" />
+    <!-- ear cups -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M30,58 h8 a3,3 0 0 1 3,3 v14 a3,3 0 0 1 -3,3 h-5 a6,6 0 0 1 -6,-6 v-8 a6,6 0 0 1 3,-6 z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M78,58 h-8 a3,3 0 0 0 -3,3 v14 a3,3 0 0 0 3,3 h5 a6,6 0 0 0 6,-6 v-8 a6,6 0 0 0 -3,-6 z" />
+    <!-- vinyl dot -->
+    <path android:fillColor="#22D3A6"
+        android:pathData="M54,66 m-5,0 a5,5 0 1 0 10,0 a5,5 0 1 0 -10,0" />
+</vector>

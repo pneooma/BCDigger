@@ -1,0 +1,1831 @@
+#!/usr/bin/env python3
+"""
+Local backend for the Bandcamp Digger Mac app.
+
+Serves the web UI and a JSON API over Bandcamp's internal endpoints:
+discovery (stations / search / free finds), My Feed (new releases from the
+artists you follow), For You (collaborative-filtering recommendations), the
+supporter explorer (who bought a release, their crates, supporter radio), and
+your own collection / wishlist. The signed-in session cookie (captured by the
+embedded login window in native.py) is the app's identity.
+
+Paid releases are never bypassed: downloads and purchases open on Bandcamp.
+Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import time
+import webbrowser
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+for p in (ROOT, HERE):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import platform_hooks  # noqa: E402 — OS-specific calls (macOS defaults / Android overrides)
+import bandcamp_bot as bot  # noqa: E402
+try:
+    import account  # noqa: E402 — persisted login session (cookie/identity)
+except Exception:  # noqa: BLE001 — degrade gracefully if not yet present
+    account = None
+try:
+    import api  # noqa: E402 — bandcamp JSON API (collection/wishlist/search)
+except Exception:  # noqa: BLE001 — degrade gracefully if not yet present
+    api = None
+try:
+    import feed  # noqa: E402 — collaborative-filtering recommendation builder
+except Exception:  # noqa: BLE001 — degrade gracefully if not yet present
+    feed = None
+try:
+    import store  # noqa: E402 — local SQLite track tags
+except Exception:  # noqa: BLE001 — degrade gracefully if not yet present
+    store = None
+try:
+    import dig  # noqa: E402 — My Feed (new releases) + supporter explorer
+except Exception:  # noqa: BLE001
+    dig = None
+try:
+    import freefinds  # noqa: E402 — free / NYP dance discovery (co-tag fan-out)
+except Exception:  # noqa: BLE001
+    freefinds = None
+try:
+    import downloader  # noqa: E402 — automatic free / $0 name-your-price downloads
+except Exception:  # noqa: BLE001
+    downloader = None
+
+# When frozen by PyInstaller, bundled data lives under sys._MEIPASS (web/ is
+# added there); otherwise it sits next to this source file.
+if getattr(sys, "frozen", False):
+    WEB_DIR = os.path.join(getattr(sys, "_MEIPASS", HERE), "web")
+else:
+    WEB_DIR = os.path.join(HERE, "web")
+SUPPORT_DIR = platform_hooks.support_dir()
+CONFIG_PATH = os.path.join(SUPPORT_DIR, "config.json")
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+# Guards the read-modify-write of the on-disk config and the shared STATE it
+# mirrors, so concurrent handler threads can't clobber each other's writes.
+# Reentrant so a handler may hold it across a mutate+_persist critical section
+# (and _persist itself re-acquires it) without deadlocking.
+_STATE_LOCK = threading.RLock()
+
+
+def save_config(cfg: dict) -> None:
+    os.makedirs(SUPPORT_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# The port the local HTTP server actually bound to (set in start_server). Used
+# by the cross-origin guard to recognize the app's own same-origin requests.
+_SERVER_PORT: int | None = None
+
+# Hostnames the local server answers to. Anything else in the Host header is
+# refused (DNS-rebinding protection: evil.example resolving to 127.0.0.1).
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# Upper bound on a POST body (JSON from the UI is a few KB at most).
+MAX_BODY = 2 * 1024 * 1024
+# Upper bound on a proxied audio preview (mp3-128 previews are a few MB).
+MAX_PROXY_BYTES = 64 * 1024 * 1024
+# Upper bound on any URL / free-text query parameter we pass on.
+MAX_URL_LEN = 2048
+MAX_TEXT_LEN = 256
+
+
+def _log(msg: str) -> None:
+    """Best-effort diagnostic line on stderr (never raises)."""
+    try:
+        sys.stderr.write("[server] %s\n" % msg)
+    except (OSError, ValueError):
+        pass
+
+
+def _host_allowed(url: str) -> bool:
+    """True if `url` is http(s) and its host is Bandcamp/bcbits (the only hosts
+    we'll ever fetch server-side with the session cookie). Rejects look-alikes
+    like evilbandcamp.com by requiring an exact match or a dotted suffix."""
+    if not url or len(url) > MAX_URL_LEN:
+        return False
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    return (host == "bandcamp.com" or host.endswith(".bandcamp.com")
+            or host == "bcbits.com" or host.endswith(".bcbits.com"))
+
+
+class _BandcampOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to Bandcamp/bcbits hosts, so an upstream (or open)
+    redirect can't turn the stream proxy into an SSRF into the local network."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_allowed(newurl):
+            raise urllib.error.HTTPError(newurl, code,
+                                         "redirect to forbidden host", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_PROXY_OPENER = urllib.request.build_opener(_BandcampOnlyRedirect)
+
+
+def _qstr(q: dict, name: str, default: str = "", maxlen: int = MAX_TEXT_LEN) -> str:
+    """First value of query param `name`, stripped and length-capped."""
+    v = q.get(name, [default])
+    return ((v[0] if v else default) or "").strip()[:maxlen]
+
+
+def _qint(q: dict, name: str, default: int, lo: int, hi: int) -> int:
+    """Query param `name` as an int clamped to [lo, hi]; default on garbage."""
+    try:
+        n = int(_qstr(q, name, str(default), 32) or default)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+class Session:
+    """In-memory auth state: the signed-in Cookie header (set at startup from
+    the saved session and by native.Api.login), plus the Chrome binary (only
+    used to open links in the user's own Chrome when it is the default)."""
+    CHROME_PATHS = platform_hooks._CHROME_PATHS
+
+    def __init__(self):
+        self.binary = next((p for p in self.CHROME_PATHS if os.path.exists(p)), None)
+        self.cookie_header: str = ""
+
+
+def _norm_excl(items) -> list:
+    """Normalize exclusion entries to {kind, match, label}; migrate old strings."""
+    out = []
+    for it in items or []:
+        if isinstance(it, str):
+            out.append({"kind": "artist", "match": it, "label": it})
+        elif isinstance(it, dict) and it.get("match"):
+            out.append({"kind": it.get("kind", "artist"), "match": it["match"],
+                        "label": it.get("label") or it["match"]})
+    return out
+
+
+def open_external(url: str) -> None:
+    """Open a URL in the user's real browser (platform-specific; see platform_hooks)."""
+    platform_hooks.open_url(url)
+
+
+BROWSER = Session()   # name kept: native.py sets BROWSER.cookie_header
+# Download manager (free / NYP auto-downloads). Paid releases are refused there
+# and opened on Bandcamp by the UI instead.
+DL = (downloader.Downloader(load_config, lambda k, v: _persist(k, v),
+                            lambda: BROWSER.cookie_header or None)
+      if downloader is not None else None)
+_cfg = load_config()
+STATE = {
+    "exclusions": _norm_excl(_cfg.get("exclusions")),  # releases or artists, never shown
+    "collection": _cfg.get("collection") or [],        # locally "liked" releases
+    "playlists": _cfg.get("playlists") or [],           # user playlists of tracks
+    "stations": _cfg.get("stations") or [],   # user-defined filter stations
+    "follows": _cfg.get("follows") or [],     # followed artists (auto-added on download)
+    "folders": _cfg.get("follow_folders") or [],
+    "cart": _cfg.get("cart") or [],
+    "fav_fans": _cfg.get("fav_fans") or [],  # favourite supporters (fan feed)          # releases / tracks to buy (in-app cart)  # user folders of followed artists/labels
+}
+
+
+def _norm_name(s: str) -> str:
+    """Loose name key for matching typed label names to Bandcamp bands:
+    accents folded, case-folded, punctuation and spacing dropped."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(s or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c)).casefold()
+    return re.sub(r"[^0-9a-z\u0370-\u03ff\u0400-\u04ff\u0600-\u06ff\u3040-\u9fff]+", "", s)
+
+
+_LABEL_WORDS = re.compile(r"\b(records?|recordings|rec|music|musik|label|collective|kollektiv)\b", re.I)
+
+
+def _match_band(name: str, cookie: str | None) -> dict:
+    """Best Bandcamp artist/label for a typed name: exact (after normalizing),
+    close (equal without words like Records/Music), or a weak top hit."""
+    cands = []
+    try:
+        for r in api.search_results(name, types="b", cookie=cookie) or []:
+            if r.get("kind") != "b" or not r.get("band_id"):
+                continue
+            cands.append({"band_id": r["band_id"], "artist": r.get("name") or "",
+                          "artistUrl": r.get("url") or "",
+                          "image": api.image_url(r.get("art_id"), 42) if r.get("art_id") else None})
+            if len(cands) >= 6:
+                break
+    except Exception as e:  # noqa: BLE001 — network: report as not found
+        return {"name": name, "match": None, "confidence": "error", "candidates": [], "error": str(e)}
+    want, loose = _norm_name(name), _norm_name(_LABEL_WORDS.sub(" ", name))
+    best, conf = None, "none"
+    for c in cands:
+        n = _norm_name(c["artist"])
+        if n == want:
+            best, conf = c, "exact"
+            break
+    if best and sum(1 for c in cands if _norm_name(c["artist"]) == want) > 1:
+        conf = "ambiguous"                      # several pages with this exact name
+    if not best:
+        for c in cands:
+            if loose and _norm_name(_LABEL_WORDS.sub(" ", c["artist"])) == loose:
+                best, conf = c, "close"
+                break
+    if not best and cands:
+        best, conf = cands[0], "weak"
+    return {"name": name, "match": best, "confidence": conf, "candidates": cands}
+
+
+def _follow_key(f: dict) -> str:
+    """Identity for a followed artist: its Bandcamp URL, else its name."""
+    return ((f.get("artistUrl") or f.get("artist") or "")).strip().lower()
+
+
+_LOCAL_FILES: dict = {}     # id -> absolute path of a downloaded file (served by /api/local_file)
+_FANFEED_CACHE: dict = {}   # fan-id list -> (ts, response)
+
+
+def _persist(key: str, value) -> None:
+    with _STATE_LOCK:
+        cfg = load_config()
+        cfg[key] = value
+        save_config(cfg)
+
+
+# Smart-feed recommendation cache: "<fan_id>:<int(exclude)>" -> {"ts": <epoch>, "data": <result>}.
+# A build makes ~40 Bandcamp API calls (~15s), so we serve it from here for 6h.
+_FEED_CACHE: dict = {}
+_FEED_TTL = 6 * 3600
+# Keys (variant ids) currently being rebuilt by a background pre-warm thread,
+# so we never start two builds for the same key at once.
+_FEED_BUILDING: set = set()
+# Short-lived caches for the discovery views (key -> {"ts", "data"}).
+_CACHE: dict = {}
+
+
+def _cached(key: str, ttl: float, build, refresh: bool = False):
+    """Return a cached build() result younger than ttl, else rebuild (only
+    successful {"ok": True} results are cached)."""
+    hit = _CACHE.get(key)
+    if hit and not refresh and time.time() - hit["ts"] < ttl:
+        return {**hit["data"], "cached": True}
+    data = build()
+    if isinstance(data, dict) and data.get("ok"):
+        _CACHE[key] = {"ts": time.time(), "data": data}
+    return data
+
+
+def _session():
+    """(cookie, fan_id, identity) from the saved login, or (None, None, {})."""
+    try:
+        sess = account.load_session() if account else None
+    except Exception as e:  # noqa: BLE001 — account module may raise anything
+        _log(f"load_session failed: {e}")
+        sess = None
+    ident = (sess or {}).get("identity") or {}
+    return (sess or {}).get("cookie"), ident.get("fan_id"), ident
+
+
+def _owned_ids(cookie, fan_id) -> set:
+    """tralbum ids the signed-in fan owns (cached 1h; one cheap call)."""
+    if not (api and cookie and fan_id):
+        return set()
+    def build():
+        cs = api.collection_summary(cookie=cookie)
+        look = ((cs or {}).get("collection_summary") or {}).get("tralbum_lookup") or {}
+        return {"ok": True, "ids": [v.get("item_id") for v in look.values()
+                                    if isinstance(v, dict)]}
+    return set(_cached(f"owned:{fan_id}", 3600, build).get("ids") or [])
+
+def _is_excluded(rel, excl: list) -> bool:
+    artist = (rel.artist or "").lower().strip()
+    label_url = (rel.label_url or "").lower()
+    rel_url = rel.url or ""
+    for e in excl:
+        match = e.get("match") or ""
+        if e.get("kind") == "release":
+            if match and match == rel_url:
+                return True
+        else:  # artist (by name, or label/band URL)
+            ml = match.lower()
+            if ml and (ml == artist or ml in label_url):
+                return True
+    return False
+
+
+def _excluded_track(t: dict, excl: list) -> bool:
+    """_is_excluded for frontend track dicts (releaseUrl / artist / artistUrl)."""
+    artist = (t.get("artist") or "").lower().strip()
+    aurl = (t.get("artistUrl") or "").lower()
+    for e in excl:
+        m = e.get("match") or ""
+        if e.get("kind") == "release":
+            if m and m == t.get("releaseUrl"):
+                return True
+        elif m and (m.lower() == artist or (aurl and m.lower() in aurl)):
+            return True
+    return False
+
+
+def _version_info() -> dict:
+    """Read version.json, bundled next to the app (or at the repo root in dev)."""
+    bases = []
+    if getattr(sys, "frozen", False):
+        bases.append(getattr(sys, "_MEIPASS", ""))
+    bases += [ROOT, HERE]
+    for base in bases:
+        if not base:
+            continue
+        p = os.path.join(base, "version.json")
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError) as e:
+                _log(f"version.json unreadable ({p}): {e}")
+    return {"version": "1.0.0", "build": 0}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP handler
+# --------------------------------------------------------------------------- #
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # noqa: A003
+        sys.stderr.write("  %s\n" % (fmt % args))
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    def _same_origin_ok(self) -> bool:
+        """Cross-origin guard for /api/ requests. FAILS OPEN: only blocks when a
+        request POSITIVELY looks cross-origin. The app's own WKWebView requests
+        are same-origin (Origin http://127.0.0.1:<port>, Sec-Fetch-Site
+        same-origin/none) and always pass."""
+        origin = self.headers.get("Origin")
+        if origin:
+            host = (urlparse(origin).hostname or "").lower()
+            port = urlparse(origin).port
+            allowed = {"127.0.0.1", "localhost"}
+            return host in allowed and port == _SERVER_PORT
+        site = self.headers.get("Sec-Fetch-Site")
+        if site:
+            return site not in ("cross-site", "same-site")
+        # No Origin / Sec-Fetch-Site: fall back to Referer when present.
+        ref = self.headers.get("Referer")
+        if ref:
+            return self._is_local_url(ref)
+        return True
+
+    @staticmethod
+    def _is_local_url(url: str) -> bool:
+        """True if `url` points at this server (local host, our port)."""
+        try:
+            p = urlparse(url)
+            host, port = (p.hostname or "").lower(), p.port
+        except ValueError:
+            return False
+        return host in _LOCAL_HOSTS and (_SERVER_PORT is None or port == _SERVER_PORT)
+
+    def _host_header_ok(self) -> bool:
+        """DNS-rebinding guard: the Host header must name the loopback
+        interface (any port). A missing Host (HTTP/1.0 clients) is allowed —
+        browsers always send one, so rebinding attacks can't omit it."""
+        raw = (self.headers.get("Host") or "").strip()
+        if not raw:
+            return True
+        try:
+            host = (urlparse("//" + raw).hostname or "").lower()
+        except ValueError:
+            return False
+        return host in _LOCAL_HOSTS
+
+    def _post_origin_ok(self) -> bool:
+        """Stricter check for state-changing requests: an Origin of "null" or a
+        non-local Origin/Referer is rejected outright."""
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            return origin != "null" and self._is_local_url(origin)
+        ref = self.headers.get("Referer")
+        if ref:
+            return self._is_local_url(ref)
+        site = self.headers.get("Sec-Fetch-Site")
+        return not site or site in ("same-origin", "none")
+
+    def _api_stream_proxy(self, q) -> None:
+        # All state here is LOCAL to this call so concurrent/sequential
+        # requests under ThreadingHTTPServer never share a buffer; the client
+        # always gets the COMPLETE body.
+        url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+        if not url:
+            return self._json({"ok": False, "error": "missing url"}, 400)
+        if not _host_allowed(url):
+            return self._json({"ok": False, "error": "forbidden host"}, 403)
+        # Fetch the full upstream body first; only start the response once we
+        # have all the bytes so we never send a partial/chunked stream.
+        try:
+            headers = {"User-Agent": bot.USER_AGENT}
+            cookie = BROWSER.cookie_header
+            if cookie:
+                headers["Cookie"] = cookie
+            # The opener follows the bandcamp stream_redirect 302 -> bcbits,
+            # but refuses redirects to any non-Bandcamp host (SSRF guard).
+            req = urllib.request.Request(url, headers=headers)
+            with _PROXY_OPENER.open(req, timeout=30) as resp:
+                data = resp.read(MAX_PROXY_BYTES + 1)
+                ctype = resp.headers.get("Content-Type") or "audio/mpeg"
+            if len(data) > MAX_PROXY_BYTES:
+                _log(f"stream_proxy: upstream body too large for {url}")
+                return self._json({"ok": False, "error": "upstream too large"}, 502)
+        except urllib.error.HTTPError as e:
+            _log(f"stream_proxy: {url} -- HTTP {e.code} {e.reason}")
+            return self._json({"ok": False, "error": f"upstream HTTP {e.code}"}, 502)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            _log(f"stream_proxy: {url} -- {e}")
+            return self._json({"ok": False, "error": str(e)}, 502)
+        # Always return the full body as 200 (ignore any client Range header;
+        # Accept-Ranges: none tells the browser not to expect partial GETs).
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError as e:
+            # Client went away (e.g. aborted waveform fetch). Headers may
+            # already be sent; just log so we don't raise out of the handler.
+            _log(f"stream_proxy: write failed {url} -- {e}")
+
+    # -- routing ------------------------------------------------------------ #
+    def do_GET(self):  # noqa: N802
+        if not self._host_header_ok():
+            return self._json({"ok": False, "error": "bad host"}, 421)
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        path = u.path
+        if path.startswith("/api/") and not self._same_origin_ok():
+            return self._json({"ok": False, "error": "cross-origin blocked"}, 403)
+        try:
+            return self._route_get(path, q)
+        except Exception as e:  # noqa: BLE001 — last-resort: never drop the socket
+            _log(f"GET {path} failed: {e!r}")
+            try:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            except OSError:
+                return None
+
+    def _route_get(self, path: str, q: dict):
+        if path in ("/", "/index.html"):
+            return self._serve_file("index.html", "text/html; charset=utf-8")
+        if path == "/api/version":
+            return self._json(_version_info())
+        if path == "/api/free_check":
+            url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+            if not url:
+                return self._json({"ok": False, "error": "missing url"}, 400)
+            if not _host_allowed(url):
+                return self._json({"ok": False, "error": "forbidden host"}, 400)
+            try:
+                def build():
+                    st = bot.release_free_status(url, cookie=BROWSER.cookie_header or None)
+                    return {"ok": st.get("free") is not None, **st}   # cache only real answers
+                st = _cached(f"fc:{url}", 86400, build)
+                return self._json({**st, "ok": True})
+            except Exception as e:  # noqa: BLE001 — scraper may raise anything
+                _log(f"free_check {url}: {e}")
+                return self._json({"ok": False, "error": str(e)}, 502)
+        if path == "/api/stream_proxy":
+            return self._api_stream_proxy(q)
+        if path == "/api/search":
+            return self._api_search(q)
+        if path == "/api/tracks":
+            url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+            if not url:
+                return self._json({"ok": False, "error": "missing url"}, 400)
+            if not _host_allowed(url):
+                return self._json({"ok": False, "error": "forbidden host"}, 400)
+            return self._json(bot.album_tracks(url, cookie=BROWSER.cookie_header or None))
+        if path == "/api/band":
+            band_id = _qstr(q, "band_id", maxlen=32)
+            if not band_id:
+                return self._json({"ok": False, "error": "missing band_id"}, 400)
+            if not band_id.isdigit():
+                return self._json({"ok": False, "error": "invalid band_id"}, 400)
+            if api is None:
+                return self._json({"ok": False, "error": "api unavailable"}, 503)
+            try:
+                return self._json({"ok": True, **api.band_discography(
+                    int(band_id), cookie=BROWSER.cookie_header or None)})
+            except Exception as e:  # noqa: BLE001 — upstream/network failure
+                _log(f"band {band_id}: {e}")
+                return self._json({"ok": False, "error": str(e)}, 502)
+        if path == "/api/tralbum":
+            band_id = _qstr(q, "band_id", maxlen=32)
+            tralbum_id = _qstr(q, "id", maxlen=32)
+            if not band_id:
+                return self._json({"ok": False, "error": "missing band_id"}, 400)
+            if not tralbum_id:
+                return self._json({"ok": False, "error": "missing id"}, 400)
+            if not (band_id.isdigit() and tralbum_id.isdigit()):
+                return self._json({"ok": False, "error": "invalid id"}, 400)
+            ttype = (_qstr(q, "type", maxlen=8) or "a")[:1].lower()
+            if ttype not in ("a", "t"):
+                ttype = "a"
+            if api is None:
+                return self._json({"ok": False, "error": "api unavailable"}, 503)
+            try:
+                return self._json({"ok": True, **api.tralbum_tracks(
+                    int(band_id), int(tralbum_id), ttype,
+                    cookie=BROWSER.cookie_header or None)})
+            except Exception as e:  # noqa: BLE001 — upstream/network failure
+                _log(f"tralbum {band_id}/{tralbum_id}: {e}")
+                return self._json({"ok": False, "error": str(e)}, 502)
+        if path == "/api/exclusions":
+            return self._json({"exclusions": STATE["exclusions"]})
+        if path == "/api/account":
+            return self._api_account()
+        if path == "/api/me/collection":
+            return self._api_me_feed("collection", q)
+        if path == "/api/me/wishlist":
+            return self._api_me_feed("wishlist", q)
+        if path == "/api/smartfeed":
+            return self._api_smartfeed(q)
+        if path == "/api/freefinds":
+            return self._api_freefinds(q)
+        if path == "/api/textsearch":
+            return self._api_textsearch(q)
+        if path == "/api/myfeed":
+            return self._api_myfeed(q)
+        if path == "/api/following":
+            return self._api_following(q)
+        if path == "/api/supporters":
+            return self._api_supporters(q)
+        if path == "/api/fan":
+            return self._api_fan(q)
+        if path == "/api/supporter_radio":
+            return self._api_supporter_radio(q)
+        if path == "/api/collection":
+            return self._json({"collection": STATE["collection"]})
+        if path == "/api/playlists":
+            return self._json({"playlists": STATE["playlists"]})
+        if path == "/api/cart":
+            return self._json({"ok": True, "cart": STATE["cart"]})
+        if path == "/api/fav_fans":
+            return self._json({"ok": True, "fans": STATE["fav_fans"]})
+        if path == "/api/local_hq":
+            return self._api_local_hq(q)
+        if path == "/api/local_file":
+            return self._api_local_file(q)
+        if path == "/api/fanfeed":
+            return self._api_fanfeed(q)
+        if path == "/api/stations":
+            return self._json({"stations": STATE["stations"]})
+        if path == "/api/follows":
+            return self._json({"follows": STATE["follows"]})
+        if path == "/api/folders":
+            return self._json({"ok": True, "folders": STATE["folders"]})
+        if path == "/api/played":
+            return self._json({"played": store.played_releases() if store else []})
+        if path == "/api/tags":
+            return self._api_tags()
+        if path == "/api/tagged":
+            return self._api_tagged(q)
+        if path == "/api/open":
+            target = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+            if (len(target) > MAX_URL_LEN
+                    or not target.startswith(("http://", "https://"))
+                    or any(c in target for c in "\r\n\x00")):
+                return self._json({"ok": False, "error": "invalid url"}, 400)
+            try:
+                open_external(target)
+            except (OSError, subprocess.SubprocessError) as e:
+                _log(f"open_external failed: {e}")
+                return self._json({"ok": False, "error": str(e)}, 500)
+            return self._json({"ok": True})
+        if path == "/api/download":
+            return self._api_download(q)
+        if path == "/api/dl/settings":
+            if DL is None:
+                return self._json({"ok": False, "error": "downloader unavailable"}, 503)
+            return self._json({"ok": True, **DL.public_settings()})
+        if path == "/api/dl/jobs":
+            if DL is None:
+                return self._json({"ok": False, "error": "downloader unavailable"}, 503)
+            return self._json({"ok": True, "jobs": DL.jobs()})
+        if path == "/api/shutdown":
+            self._json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        if path.startswith("/api/"):
+            return self._json({"ok": False, "error": "not found"}, 404)
+        safe = os.path.normpath(path.lstrip("/"))
+        if not safe.startswith("..") and not os.path.isabs(safe):
+            return self._serve_file(safe, _guess_type(safe))
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):  # noqa: N802
+        if not self._host_header_ok():
+            return self._json({"ok": False, "error": "bad host"}, 421)
+        u = urlparse(self.path)
+        path = u.path
+        if not (self._same_origin_ok() and self._post_origin_ok()):
+            return self._json({"ok": False, "error": "cross-origin blocked"}, 403)
+        # Body-size cap: read (at most MAX_BODY bytes) once, up front.
+        raw_len = self.headers.get("Content-Length")
+        try:
+            n = int(raw_len) if raw_len not in (None, "") else 0
+        except ValueError:
+            return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
+        if n < 0:
+            return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
+        if n > MAX_BODY:
+            self.close_connection = True   # unread body left on the socket
+            return self._json({"ok": False, "error": "request body too large"}, 413)
+        try:
+            self._raw_body = self.rfile.read(n) if n else b""
+        except OSError as e:
+            _log(f"POST {path}: body read failed: {e}")
+            self.close_connection = True
+            return None
+        try:
+            return self._route_post(path)
+        except Exception as e:  # noqa: BLE001 — last-resort: never drop the socket
+            _log(f"POST {path} failed: {e!r}")
+            try:
+                return self._json({"ok": False, "error": str(e)}, 500)
+            except OSError:
+                return None
+
+    def _route_post(self, path: str):
+        if path == "/api/exclusions":
+            return self._api_exclusions()
+        if path == "/api/like":
+            return self._api_like()
+        if path == "/api/wishlist":
+            return self._api_wishlist()
+        if path == "/api/bc_follow":
+            return self._api_bc_follow()
+        if path == "/api/folders":
+            return self._api_folders()
+        if path == "/api/resolve_bands":
+            return self._api_resolve_bands()
+        if path == "/api/playlists":
+            return self._api_playlists()
+        if path == "/api/cart":
+            return self._api_cart()
+        if path == "/api/fav_fans":
+            return self._api_fav_fans()
+        if path == "/api/stations":
+            return self._api_stations()
+        if path == "/api/follows":
+            return self._api_follows()
+        if path == "/api/tag":
+            return self._api_tag()
+        if path == "/api/event":
+            return self._api_event()
+        if path == "/api/copy":   # clipboard fallback for the WKWebView
+            text = str(self._read_body().get("text") or "")[:2000]
+            if platform_hooks.copy_text(text):
+                return self._json({"ok": True})
+            _log("copy_text failed or unsupported")
+            return self._json({"ok": False, "error": "clipboard unavailable"}, 500)
+        if path.startswith("/api/dl/"):
+            return self._api_dl(path)
+        if path == "/api/logout":
+            return self._api_logout()
+        self._json({"ok": False, "error": "not found"}, 404)
+
+    def _api_dl(self, path: str) -> None:
+        """Automatic downloads: settings, queue, per-job actions, emailed links."""
+        if DL is None:
+            return self._json({"ok": False, "error": "downloader unavailable"}, 503)
+        body = self._read_body()
+        try:
+            if path == "/api/dl/settings":
+                return self._json({"ok": True, **DL.save_settings(body)})
+            if path == "/api/dl/enqueue":
+                rels = [r for r in (body.get("releases") or [])[:500]
+                        if isinstance(r, dict) and _host_allowed(str(r.get("url") or ""))]
+                ids = DL.enqueue(rels, force=bool(body.get("force")))
+                return self._json({"ok": True, "ids": ids, "jobs": DL.jobs()})
+            if path == "/api/dl/action":
+                return self._json(DL.action(str(body.get("action") or ""), str(body.get("id") or "")))
+            if path == "/api/dl/link":
+                return self._json(DL.add_link(str(body.get("url") or "")[:MAX_URL_LEN]))
+            if path == "/api/dl/test_inbox":
+                return self._json(DL.test_inbox())
+            if path == "/api/dl/open_folder":
+                return self._json(DL.open_folder())
+        except downloader.DownloadError as e:
+            return self._json({"ok": False, "error": str(e)}, 400)
+        return self._json({"ok": False, "error": "not found"}, 404)
+
+    def _api_playlists(self) -> None:
+        body = self._read_body()
+        action = body.get("action")
+        new_id = None
+        with _STATE_LOCK:
+            pls = STATE["playlists"]
+            if action == "create":
+                name = (body.get("name") or "New playlist").strip()
+                pid = (max([p["id"] for p in pls], default=0) + 1)
+                new_id = pid
+                pls.insert(0, {"id": pid, "name": name, "items": []})
+            elif action == "delete":
+                pls = [p for p in pls if p["id"] != body.get("id")]
+            elif action == "rename":
+                for p in pls:
+                    if p["id"] == body.get("id"):
+                        p["name"] = (body.get("name") or p["name"]).strip()
+            elif action == "add_track":
+                tr = body.get("track") or {}
+                for p in pls:
+                    if p["id"] == body.get("id"):
+                        if not any(it.get("stream") == tr.get("stream") for it in p["items"]):
+                            p["items"].append(tr)
+            elif action == "add_to_named":
+                # Find-or-create a playlist by name and append the track (deduped
+                # by release URL or stream). Used to auto-maintain "Downloaded".
+                name = (body.get("name") or "").strip()
+                tr = body.get("track") or {}
+                if name and (tr.get("releaseUrl") or tr.get("stream")):
+                    pl = next((p for p in pls if p.get("name") == name), None)
+                    if pl is None:
+                        pid = (max([p["id"] for p in pls], default=0) + 1)
+                        pl = {"id": pid, "name": name, "items": []}
+                        pls.append(pl)
+                    ks, ku = tr.get("stream"), tr.get("releaseUrl")
+                    dup = any((ks and it.get("stream") == ks) or
+                              (ku and it.get("releaseUrl") == ku)
+                              for it in pl["items"])
+                    if not dup:
+                        pl["items"].append(tr)
+            elif action == "remove_track":
+                idx = body.get("index")
+                for p in pls:
+                    if p["id"] == body.get("id") and isinstance(idx, int) and 0 <= idx < len(p["items"]):
+                        p["items"].pop(idx)
+            elif action == "reorder":
+                order = body.get("order") or []
+                rank = {pid: i for i, pid in enumerate(order)}
+                pls = sorted(pls, key=lambda p: rank.get(p.get("id"), 1e9))
+            STATE["playlists"] = pls
+            _persist("playlists", pls)
+        resp = {"ok": True, "playlists": pls}
+        if new_id is not None:
+            resp["id"] = new_id
+        self._json(resp)
+
+    def _api_cart(self) -> None:
+        """In-app cart: releases or single tracks to buy, kept until bought/removed.
+        Actions: add {items:[...]}, remove {key}, clear, bought {key}, update {key, ...}."""
+        body = self._read_body()
+        action = body.get("action")
+        keep = ("url", "title", "artist", "art_id", "item_id", "item_type", "band_id",
+                "track", "track_url", "price", "currency", "nyp", "release")
+
+        def key_of(it: dict) -> str:
+            return f"{it.get('url', '')}#{(it.get('track') or '').strip().lower()}"
+
+        with _STATE_LOCK:
+            cart = list(STATE["cart"])
+            if action == "add":
+                have = {key_of(it) for it in cart}
+                added = 0
+                for raw in (body.get("items") or [])[:500]:
+                    if not isinstance(raw, dict) or not _host_allowed(str(raw.get("url") or "")):
+                        continue
+                    it = {k: raw.get(k) for k in keep if raw.get(k) not in (None, "")}
+                    for k in ("title", "artist", "track", "release"):
+                        if k in it:
+                            it[k] = str(it[k])[:300]
+                    if it.get("track_url") and not _host_allowed(str(it["track_url"])):
+                        it.pop("track_url")
+                    it["key"] = key_of(it)
+                    it["added"] = int(time.time())
+                    if it["key"] in have:
+                        continue
+                    have.add(it["key"])
+                    cart.append(it)
+                    added += 1
+                resp_extra = {"added": added}
+            elif action in ("remove", "bought"):
+                k = str(body.get("key") or "")
+                cart = [it for it in cart if it.get("key") != k]
+                resp_extra = {}
+            elif action == "update":
+                k = str(body.get("key") or "")
+                for it in cart:
+                    if it.get("key") == k:
+                        for f in ("price", "currency", "nyp", "track_url"):
+                            if f in body:
+                                it[f] = body[f]
+                resp_extra = {}
+            elif action == "clear":
+                cart = []
+                resp_extra = {}
+            else:
+                return self._json({"ok": False, "error": "unknown action"}, 400)
+            STATE["cart"] = cart
+            _persist("cart", cart)
+        self._json({"ok": True, "cart": cart, **resp_extra})
+
+    def _api_local_hq(self, q: dict) -> None:
+        """Is this track on disk in full quality (a download, not an [LQ] copy)?
+        Returns an id to stream it from /api/local_file."""
+        url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+        if DL is None or not _host_allowed(url):
+            return self._json({"ok": False})
+        path = DL.local_hq_file(url, _qstr(q, "num", maxlen=8), _qstr(q, "title", maxlen=300))
+        if not path:
+            return self._json({"ok": False})
+        fid = hashlib.sha1(path.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+        _LOCAL_FILES[fid] = path
+        ext = os.path.splitext(path)[1].lower().lstrip(".")
+        return self._json({"ok": True, "id": fid, "format": ext, "size": os.path.getsize(path),
+                           "name": os.path.basename(path)})
+
+    def _api_local_file(self, q: dict) -> None:
+        """Stream a downloaded file (Range requests, so seeking works on big WAVs).
+        Only ids handed out by /api/local_hq are served."""
+        path = _LOCAL_FILES.get(_qstr(q, "id", maxlen=40))
+        if not path or not os.path.isfile(path):
+            return self._json({"ok": False, "error": "not found"}, 404)
+        size = os.path.getsize(path)
+        ctype = {".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+                 ".aac": "audio/aac", ".aif": "audio/aiff", ".aiff": "audio/aiff",
+                 ".ogg": "audio/ogg", ".alac": "audio/mp4"}.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+        start, end = 0, size - 1
+        rng = self.headers.get("Range") or ""
+        m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return None
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                self.send_response(206 if m and (m.group(1) or m.group(2)) else 200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - start + 1))
+                if m and (m.group(1) or m.group(2)):
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(256 * 1024, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except OSError as e:   # client went away mid-stream (seek, track change)
+            _log(f"local_file: {e}")
+        return None
+
+    def _api_fav_fans(self) -> None:
+        """Favourite supporters: add {fan:{fan_id,name,username,url,image}} / remove {fan_id}."""
+        body = self._read_body()
+        action = body.get("action")
+        with _STATE_LOCK:
+            fans = list(STATE["fav_fans"])
+            if action == "add":
+                f = body.get("fan") or {}
+                fid = str(f.get("fan_id") or "")
+                if not fid.isdigit():
+                    return self._json({"ok": False, "error": "missing fan_id"}, 400)
+                if not any(str(x.get("fan_id")) == fid for x in fans):
+                    url = str(f.get("url") or "")
+                    fans.append({"fan_id": int(fid), "name": str(f.get("name") or "")[:200],
+                                 "username": str(f.get("username") or "")[:100],
+                                 "url": url if _host_allowed(url) else "",
+                                 "image": str(f.get("image") or "")[:500],
+                                 "added": int(time.time())})
+            elif action == "remove":
+                fid = str(body.get("fan_id") or "")
+                fans = [x for x in fans if str(x.get("fan_id")) != fid]
+            else:
+                return self._json({"ok": False, "error": "unknown action"}, 400)
+            STATE["fav_fans"] = fans
+            _persist("fav_fans", fans)
+        _FANFEED_CACHE.clear()
+        self._json({"ok": True, "fans": fans})
+
+    def _api_fanfeed(self, q: dict) -> None:
+        """What your favourite supporters recently bought + wishlisted, newest first.
+        Cached ~20 min (each refresh is 2 Bandcamp calls per fan)."""
+        if dig is None:
+            return self._json({"ok": False, "error": "unavailable", "items": []})
+        fans = list(STATE["fav_fans"])[:60]
+        key = ",".join(str(f.get("fan_id")) for f in fans)
+        hit = _FANFEED_CACHE.get(key)
+        if hit and _qstr(q, "refresh") != "1" and time.time() - hit[0] < 20 * 60:
+            return self._json({**hit[1], "cached": True})
+        cookie = BROWSER.cookie_header or None
+
+        def crate(job):
+            f, kind = job
+            try:
+                return f, kind, dig.fan_crate(int(f["fan_id"]), kind, count=24, cookie=cookie)
+            except Exception as e:  # noqa: BLE001 — one fan's failure never sinks the feed
+                return f, kind, {"ok": False, "error": str(e), "items": []}
+
+        jobs = [(f, k) for f in fans for k in ("collection", "wishlist")]
+        items, errors = [], 0
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for f, kind, d in ex.map(crate, jobs):
+                if not d.get("ok"):
+                    errors += 1
+                    continue
+                for t in d.get("items") or []:
+                    t = dict(t)
+                    t.update(fan_id=f["fan_id"], fan_name=f.get("name") or f.get("username") or "",
+                             fan_image=f.get("image") or "",
+                             fan_act="bought" if kind == "collection" else "wishlisted")
+                    items.append(t)
+        items.sort(key=lambda t: t.get("added") or 0, reverse=True)
+        out = {"ok": True, "items": items[:600], "fans": len(fans), "errors": errors,
+               "ts": int(time.time())}
+        _FANFEED_CACHE.clear()
+        _FANFEED_CACHE[key] = (time.time(), out)
+        self._json(out)
+
+    def _api_stations(self) -> None:
+        body = self._read_body()
+        action = body.get("action")
+        with _STATE_LOCK:
+            sts = STATE["stations"]
+            if action == "create":
+                sid = (max([s["id"] for s in sts], default=0) + 1)
+                sts.append({
+                    "id": sid,
+                    "name": (body.get("name") or "Station").strip(),
+                    "tags": body.get("tags") or [],
+                    "slice": body.get("slice") or "new",
+                    "loc": body.get("loc") or [],
+                    "years": body.get("years") or "",
+                    "minT": body.get("minT"),
+                })
+            elif action == "delete":
+                sts = [s for s in sts if s.get("id") != body.get("id")]
+            elif action == "update":
+                sid = body.get("id")
+                for s in sts:
+                    if s.get("id") == sid:
+                        s["name"] = (body.get("name") or s.get("name") or "Station").strip()
+                        s["tags"] = body.get("tags") or []
+                        s["slice"] = body.get("slice") or "new"
+                        s["loc"] = body.get("loc") or []
+                        s["years"] = body.get("years") or ""
+                        s["minT"] = body.get("minT")
+                        break
+            elif action == "reorder":
+                order = body.get("order") or []
+                pos = {sid: i for i, sid in enumerate(order)}
+                sts = sorted(sts, key=lambda s: pos.get(s.get("id"), 1_000_000))
+            STATE["stations"] = sts
+            _persist("stations", sts)
+        self._json({"ok": True, "stations": sts})
+
+    def _api_tag(self) -> None:
+        """Add/remove a tag on a track (or just read back the current tags)."""
+        if not store:
+            return self._json({"ok": False, "error": "store unavailable"})
+        body = self._read_body()
+        action = body.get("action")
+        tag = (body.get("tag") or "").strip()
+        track = body.get("track") or {}
+        try:
+            if action == "add" and tag:
+                store.tag_track(track, tag)
+            elif action == "remove":
+                store.untag_track(store.track_key(track), tag)
+            # 'list' (or anything else) → no-op, just read back below.
+            return self._json({"ok": True, "tags": store.list_tags(),
+                               "trackTags": store.tags_for(store.track_key(track))})
+        except Exception as e:  # noqa: BLE001 — sqlite / store errors
+            _log(f"tag {action}: {e}")
+            return self._json({"ok": False, "error": str(e)}, 500)
+
+    def _api_tags(self) -> None:
+        """Return all tags with their track counts."""
+        if not store:
+            return self._json({"ok": False, "error": "store unavailable"})
+        try:
+            return self._json({"ok": True, "tags": store.list_tags()})
+        except Exception as e:  # noqa: BLE001 — sqlite / store errors
+            _log(f"list_tags: {e}")
+            return self._json({"ok": False, "error": str(e)}, 500)
+
+    def _api_tagged(self, q: dict) -> None:
+        """Return the full track dicts tagged with a given tag name."""
+        if not store:
+            return self._json({"ok": False, "error": "store unavailable"})
+        tag = _qstr(q, "tag")
+        try:
+            items = store.tracks_with_tag(tag) if tag else []
+            return self._json({"ok": True, "items": items})
+        except Exception as e:  # noqa: BLE001 — sqlite / store errors
+            _log(f"tracks_with_tag {tag!r}: {e}")
+            return self._json({"ok": False, "error": str(e)}, 500)
+
+    def _api_account(self) -> None:
+        """Return the logged-in identity from the stored session (no network —
+        avoids hammering Bandcamp / hitting rate limits on every call).
+
+        One-time enrichment: if the stored identity lacks a non-empty image_url
+        and we have a cookie, fetch a fresh identity once, merge & persist it."""
+        if account is not None:
+            try:
+                sess = account.load_session()
+                if sess and sess.get("identity"):
+                    identity = sess["identity"]
+                    cookie = sess.get("cookie")
+                    if not (identity.get("image_url") or "").strip() and cookie:
+                        try:
+                            fresh = account.fetch_identity(cookie)
+                            if fresh and (fresh.get("image_url") or "").strip():
+                                account.save_session(cookie, sess.get("crumb"), fresh)
+                                return self._json({"logged_in": True, **fresh})
+                        except Exception as e:  # noqa: BLE001 — network hiccup; fall back
+                            _log(f"identity refresh failed: {e}")
+                    return self._json({"logged_in": True, **identity})
+            except Exception as e:  # noqa: BLE001 — unreadable session = signed out
+                _log(f"account: {e}")
+        self._json({"logged_in": False})
+
+    def _api_logout(self) -> None:
+        """Forget the persisted session and drop the in-memory auth cookie."""
+        if account is not None:
+            try:
+                account.clear_session()
+            except Exception as e:  # noqa: BLE001 — still drop the in-memory cookie
+                _log(f"clear_session failed: {e}")
+        BROWSER.cookie_header = ""
+        self._json({"ok": True})
+
+    def _api_me_feed(self, kind: str, q: dict) -> None:
+        """Logged-in collection / wishlist as playable tracks (paginated via a
+        cursor token). `kind` is 'collection' or 'wishlist'."""
+        if api is None or account is None:
+            return self._json({"ok": False, "error": "not signed in"})
+        try:
+            sess = account.load_session()
+            fan_id = (sess or {}).get("identity", {}).get("fan_id")
+            if not sess or not fan_id:
+                return self._json({"ok": False, "error": "not signed in"})
+            token = _qstr(q, "token", maxlen=512) or None
+            count = _qint(q, "count", 40, 1, 100)
+            fetch = api.collection_items if kind == "collection" else api.wishlist_items
+            resp = fetch(fan_id, older_than_token=token, count=count,
+                         cookie=sess.get("cookie"))
+            if isinstance(resp, dict) and resp.get("error"):
+                return self._json({"ok": False, "error": resp["error"]})
+            return self._json({"ok": True, "items": api.collection_to_tracks(resp),
+                               "next_token": resp.get("last_token"),
+                               "more": bool(resp.get("more_available"))})
+        except Exception as e:  # noqa: BLE001 — upstream/network failure
+            _log(f"me/{kind}: {e}")
+            return self._json({"ok": False, "error": str(e)}, 502)
+
+    def _api_smartfeed(self, q: dict) -> None:
+        """Collaborative-filtering recommendation feed for the signed-in user.
+
+        Builds ~40 Bandcamp API calls (~15s) synchronously — fine under
+        ThreadingHTTPServer — then caches per fan_id for 6h. `?refresh=1`
+        forces a rebuild and bypasses the cache read."""
+        if account is None:
+            return self._json({"ok": False, "error": "not signed in"})
+        try:
+            sess = account.load_session()
+            identity = (sess or {}).get("identity") or {}
+            fan_id = identity.get("fan_id")
+            cookie = (sess or {}).get("cookie")
+            if not sess or not fan_id or not cookie:
+                return self._json({"ok": False, "error": "not signed in"})
+        except Exception as e:  # noqa: BLE001 — unreadable session = signed out
+            _log(f"smartfeed session: {e}")
+            return self._json({"ok": False, "error": "not signed in"})
+        if feed is None:
+            return self._json({"ok": False, "error": "feed engine unavailable"})
+        refresh = (q.get("refresh", [""])[0] or "") in ("1", "true", "on")
+        exclude = (q.get("nodj", ["1"])[0] or "1") not in ("0", "false", "off")
+        free_only = (q.get("free", ["0"])[0] or "0") in ("1", "true", "on")
+        genres_raw = _qstr(q, "genres", maxlen=512)
+        feed_genres = [s.strip().lower() for s in genres_raw.split(",") if s.strip()][:8]
+        # Genres only affect the build in free-only mode, so leave them out of
+        # the cache key otherwise — avoids redundant rebuilds when the genre bar
+        # changes in normal mode.
+        genre_key = ','.join(feed_genres) if free_only else ""
+        focus_raw = (_qstr(q, "focus", "auto") or "auto").lower()
+        focus = focus_raw if focus_raw in ("auto", "off") else [
+            int(x) for x in focus_raw.split(",")[:32] if x.strip().isdigit()] or "auto"
+        # In-app engagement (plays/likes/downloads) + the user's exclusions
+        # personalize the feed. `strong_n` (deliberate signals) and the exclusion
+        # count go in the cache key so a new like/download/dislike invalidates the
+        # cached feed; frequent plays don't thrash it (they fold in on rebuild).
+        engagement = store.engagement() if store else None
+        exclusions = STATE["exclusions"]
+        played = (engagement or {}).get("played") or []   # already-heard releases
+        strong_n = (engagement or {}).get("strong_n", 0)
+        key = (f"{fan_id}:{int(exclude)}:{int(free_only)}:{genre_key}"
+               f":{strong_n}:{len(exclusions)}:{focus_raw}")
+        if not refresh:
+            entry = _FEED_CACHE.get(key)
+            if entry and (time.time() - entry["ts"]) < _FEED_TTL:
+                # Serve the cached result instantly. If it's getting stale
+                # (older than an hour), kick a background daemon to rebuild
+                # this exact variant so next time is fresh.
+                if (time.time() - entry["ts"]) > 3600:
+                    self._prewarm_feed(key, cookie, fan_id, exclude, free_only,
+                                       feed_genres=feed_genres, focus=focus,
+                                       engagement=engagement, exclusions=exclusions,
+                                       played=played)
+                return self._json({**entry["data"], "cached": True})
+        try:
+            data = feed.build_feed(cookie, fan_id, limit=60,
+                                   exclude_djsets=exclude, free_only=free_only,
+                                   feed_genres=feed_genres, now=time.time(), focus=focus,
+                                   engagement=engagement, exclusions=exclusions,
+                                   played=played)
+            if data.get("ok"):
+                _FEED_CACHE[key] = {"ts": time.time(), "data": data}
+            return self._json({**data, "cached": False})
+        except Exception as e:  # noqa: BLE001 — feed engine / upstream failure
+            _log(f"smartfeed build: {e}")
+            return self._json({"ok": False, "error": str(e), "tracks": []}, 502)
+
+    def _prewarm_feed(self, key: str, cookie: str, fan_id, exclude: bool,
+                      free_only: bool, feed_genres=None, focus="auto",
+                      engagement=None, exclusions=None, played=None) -> None:
+        """Rebuild a stale (but still cached) feed variant in the background and
+        refresh `_FEED_CACHE[key]`. `_FEED_BUILDING` guards against starting a
+        second build for the same key while one is already in flight."""
+        if key in _FEED_BUILDING:
+            return
+        _FEED_BUILDING.add(key)
+
+        def _work():
+            try:
+                data = feed.build_feed(cookie, fan_id, limit=60,
+                                       exclude_djsets=exclude,
+                                       free_only=free_only, focus=focus,
+                                       feed_genres=feed_genres, now=time.time(),
+                                       engagement=engagement, exclusions=exclusions,
+                                       played=played)
+                if data.get("ok"):
+                    _FEED_CACHE[key] = {"ts": time.time(), "data": data}
+            except Exception as e:  # noqa: BLE001
+                _log(f"feed pre-warm {key}: {e}")
+            finally:
+                _FEED_BUILDING.discard(key)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    # -- My Feed / following / supporters ----------------------------------- #
+    def _api_myfeed(self, q: dict) -> None:
+        """New releases from followed artists/labels (Bandcamp follows + local
+        follows), newest first. Cached 20 min; `?refresh=1` rebuilds."""
+        if dig is None:
+            return self._json({"ok": False, "error": "feed unavailable", "tracks": []})
+        cookie, fan_id, _ = _session()
+        days = _qint(q, "days", 45, 7, 120)
+        refresh = (q.get("refresh", [""])[0] or "") in ("1", "true")
+        follows = self._resolve_local_follows(cookie)
+        key = f"myfeed:{fan_id}:{days}:{len(follows)}"
+        data = _cached(key, 1200, lambda: dig.new_releases(
+            cookie, fan_id, follows, days=days, max_pages=10), refresh=refresh)
+        excl = STATE["exclusions"]
+        if excl and data.get("ok"):
+            data = {**data, "tracks": [t for t in data["tracks"] if not _excluded_track(t, excl)]}
+        return self._json({**data, "signed_in": bool(cookie and fan_id)})
+
+    def _resolve_local_follows(self, cookie) -> list:
+        """Locally-followed artists, backfilling missing band ids (one page
+        scrape each, persisted) so their discographies can be read."""
+        with _STATE_LOCK:
+            follows = [dict(f) for f in STATE["follows"]]
+        changed = False
+        for f in follows:
+            if not f.get("band_id") and f.get("artistUrl") and not f.get("_no_id"):
+                bid = dig.resolve_band_id(f["artistUrl"], cookie=cookie)
+                if bid:
+                    f["band_id"] = bid
+                else:
+                    f["_no_id"] = True
+                changed = True
+        if changed:
+            with _STATE_LOCK:
+                STATE["follows"] = follows
+                _persist("follows", follows)
+        return [f for f in follows if f.get("band_id")]
+
+    def _api_following(self, q: dict) -> None:
+        """Artists/labels followed on Bandcamp (cached 1h) + local follows."""
+        cookie, fan_id, _ = _session()
+        bands = []
+        if api and cookie and fan_id:
+            def build():
+                rows = api.all_following(fan_id, "bands", cookie=cookie)
+                return {"ok": True, "bands": [{
+                    "band_id": r.get("band_id"), "artist": r.get("name"),
+                    "artistUrl": api.band_url(r.get("url_hints")),
+                    "image": api.image_url(r.get("image_id"), 42),
+                    "art_id": r.get("art_id"), "location": r.get("location"),
+                    "source": "bandcamp"} for r in rows]}
+            refresh = (q.get("refresh", [""])[0] or "") in ("1", "true")
+            bands = _cached(f"following:{fan_id}", 3600, build, refresh).get("bands") or []
+        seen = {b["band_id"] for b in bands if b.get("band_id")}
+        local = [{**f, "source": "local"} for f in STATE["follows"]
+                 if not f.get("band_id") or f.get("band_id") not in seen]
+        return self._json({"ok": True, "bands": bands, "local": local,
+                           "signed_in": bool(cookie and fan_id)})
+
+    def _tralbum_ref(self, q: dict):
+        """(item_type, item_id) from ?type=&id=, else resolved from ?url=."""
+        tid = _qstr(q, "id", maxlen=32)
+        tt = ((_qstr(q, "type", "a", 16) or "a").lower() or "a")[:1]
+        if tt not in ("a", "t"):
+            tt = "a"
+        if tid.isdigit():
+            return tt, int(tid)
+        url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+        if url and _host_allowed(url):
+            info = _cached(f"rel:{url}", 86400, lambda: bot.album_tracks(
+                url, cookie=BROWSER.cookie_header or None))
+            if info.get("item_id"):
+                return info.get("item_type") or "a", int(info["item_id"])
+        return None, None
+
+    def _api_supporters(self, q: dict) -> None:
+        if dig is None:
+            return self._json({"ok": False, "error": "unavailable", "fans": []})
+        tt, tid = self._tralbum_ref(q)
+        if not tid:
+            return self._json({"ok": False, "error": "unknown release", "fans": []})
+        data = _cached(f"sup:{tt}{tid}", 1800, lambda: dig.supporters(
+            tt, tid, cookie=BROWSER.cookie_header or None))
+        return self._json({**data, "item_type": tt, "item_id": tid})
+
+    def _api_fan(self, q: dict) -> None:
+        """Any fan's collection (?kind=collection) or wishlist, paginated."""
+        if dig is None:
+            return self._json({"ok": False, "error": "unavailable", "items": []})
+        fid = _qstr(q, "fan_id", maxlen=32)
+        if not fid.isdigit():
+            return self._json({"ok": False, "error": "missing fan_id", "items": []}, 400)
+        kind = "wishlist" if _qstr(q, "kind") == "wishlist" else "collection"
+        token = _qstr(q, "token", maxlen=512) or None
+        return self._json(dig.fan_crate(int(fid), kind, token=token,
+                                        cookie=BROWSER.cookie_header or None))
+
+    def _api_supporter_radio(self, q: dict) -> None:
+        """'Supporters of this also bought' playlist for a release."""
+        if dig is None:
+            return self._json({"ok": False, "error": "unavailable", "tracks": []})
+        tt, tid = self._tralbum_ref(q)
+        if not tid:
+            return self._json({"ok": False, "error": "unknown release", "tracks": []})
+        cookie, fan_id, _ = _session()
+        owned = _owned_ids(cookie, fan_id)
+        excl = STATE["exclusions"]
+        skip_urls = [e["match"] for e in excl if e.get("kind") == "release"]
+        skip_artists = [e["match"] for e in excl if e.get("kind") != "release"]
+        data = _cached(f"srad:{tt}{tid}:{len(excl)}", 3600, lambda: dig.supporter_radio(
+            tt, tid, cookie=BROWSER.cookie_header or None, owned=owned,
+            skip_urls=skip_urls, skip_artists=skip_artists))
+        return self._json({**data, "item_type": tt, "item_id": tid})
+
+    def _api_textsearch(self, q: dict) -> None:
+        """Normalized Bandcamp search results (bands/albums/tracks/fans)."""
+        query = _qstr(q, "q")
+        if not query:
+            return self._json({"ok": True, "results": []})
+        if api is None:
+            return self._json({"ok": True, "results": []})
+        types = _qstr(q, "type", maxlen=32)
+        types = types if types and types != "all" else None
+        cookie = None
+        if account is not None:
+            try:
+                sess = account.load_session()
+                cookie = (sess or {}).get("cookie")
+            except Exception as e:  # noqa: BLE001 — search anonymously instead
+                _log(f"textsearch session: {e}")
+                cookie = None
+        try:
+            return self._json({"ok": True,
+                               "results": api.search_results(query, types=types,
+                                                             cookie=cookie)})
+        except Exception as e:  # noqa: BLE001 — upstream/network failure
+            _log(f"textsearch {query!r}: {e}")
+            return self._json({"ok": False, "error": str(e)}, 502)
+
+    def _api_wishlist(self) -> None:
+        """Add/remove an item from the signed-in user's Bandcamp wishlist."""
+        if api is None or account is None:
+            return self._json({"ok": False, "error": "not signed in"})
+        try:
+            sess = account.load_session()
+            identity = (sess or {}).get("identity") or {}
+            fan_id = identity.get("fan_id")
+            cookie = (sess or {}).get("cookie")
+            if not sess or not fan_id or not cookie:
+                return self._json({"ok": False, "error": "not signed in"})
+            body = self._read_body()
+            return self._json(account.wishlist_toggle(
+                body.get("action"), cookie, fan_id, body.get("item_id"),
+                body.get("item_type"), body.get("band_id"), identity.get("url")))
+        except Exception as e:  # noqa: BLE001 — upstream/network failure
+            _log(f"wishlist toggle: {e}")
+            return self._json({"ok": False, "error": str(e)}, 502)
+
+    def _api_folders(self) -> None:
+        """Folders of followed artists/labels: create / rename / delete / add / remove."""
+        body = self._read_body()
+        action = str(body.get("action") or "")
+        fid = str(body.get("id") or "")
+        name = str(body.get("name") or "").strip()[:80]
+        with _STATE_LOCK:
+            folders = STATE["folders"]
+            f = next((x for x in folders if x.get("id") == fid), None)
+            out = {"ok": True}
+            if action == "create":
+                if not name:
+                    return self._json({"ok": False, "error": "a folder needs a name"}, 400)
+                f = next((x for x in folders if x["name"].casefold() == name.casefold()), None)
+                if f is None:
+                    import uuid
+                    f = {"id": uuid.uuid4().hex[:8], "name": name, "members": [],
+                         "created": int(time.time())}
+                    folders.append(f)
+                out["id"] = f["id"]
+            elif f is None:
+                return self._json({"ok": False, "error": "no such folder"}, 404)
+            elif action == "rename":
+                if not name:
+                    return self._json({"ok": False, "error": "a folder needs a name"}, 400)
+                f["name"] = name
+            elif action == "delete":
+                folders.remove(f)
+            elif action == "add":
+                have = {str(m.get("band_id")) for m in f["members"]}
+                added = 0
+                for m in (body.get("members") or [])[:500]:
+                    bid = str((m or {}).get("band_id") or "")
+                    if not bid.isdigit() or bid in have:
+                        continue
+                    url = str(m.get("artistUrl") or "")
+                    f["members"].append({"band_id": int(bid), "artist": str(m.get("artist") or "")[:200],
+                                         "artistUrl": url if (not url or _host_allowed(url)) else "",
+                                         "image": str(m.get("image") or "")[:300] or None,
+                                         "added": int(time.time())})
+                    have.add(bid)
+                    added += 1
+                out["added"] = added
+            elif action == "remove":
+                bid = str(body.get("band_id") or "")
+                f["members"] = [m for m in f["members"] if str(m.get("band_id")) != bid]
+            else:
+                return self._json({"ok": False, "error": f"unknown action {action!r}"}, 400)
+            _persist("follow_folders", folders)
+            out["folders"] = folders
+        return self._json(out)
+
+    def _api_resolve_bands(self) -> None:
+        """Match typed names (bulk add) to Bandcamp artists/labels."""
+        if api is None:
+            return self._json({"ok": False, "error": "search unavailable"}, 503)
+        body = self._read_body()
+        names, seen = [], set()
+        for n in (body.get("names") or [])[:150]:
+            n = re.sub(r"\s+", " ", str(n or "")).strip()[:120]
+            if n and n.casefold() not in seen:
+                seen.add(n.casefold())
+                names.append(n)
+        cookie, _fan, _ = _session()
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            results = list(ex.map(lambda n: _match_band(n, cookie), names))
+        return self._json({"ok": True, "results": results})
+
+    def _api_bc_follow(self) -> None:
+        """Follow / unfollow an artist or label on Bandcamp (and drop any in-app
+        follow of it on unfollow)."""
+        cookie, fan_id, identity = _session()
+        if account is None or not cookie or not fan_id:
+            return self._json({"ok": False, "error": "sign in to change who you follow on Bandcamp"})
+        body = self._read_body()
+        band_id = str(body.get("band_id") or "").strip()
+        if not band_id.isdigit():
+            return self._json({"ok": False, "error": "invalid band_id"}, 400)
+        action = (body.get("action") or "unfollow").strip().lower()
+        ref = str(body.get("artistUrl") or "")
+        if not (ref and _host_allowed(ref)):
+            ref = identity.get("url") or "https://bandcamp.com/"
+        try:
+            res = account.follow_band(action, cookie, fan_id, int(band_id), referer=ref)
+        except Exception as e:  # noqa: BLE001 — upstream/network failure
+            _log(f"bc_follow {band_id}: {e}")
+            return self._json({"ok": False, "error": str(e)}, 502)
+        if res.get("ok"):
+            _CACHE.pop(f"following:{fan_id}", None)       # the follow list changed
+            for k in [k for k in _CACHE if k.startswith("myfeed")]:
+                _CACHE.pop(k, None)
+            if action == "unfollow":
+                with _STATE_LOCK:
+                    before = len(STATE["follows"])
+                    STATE["follows"] = [f for f in STATE["follows"]
+                                        if str(f.get("band_id") or "") != band_id]
+                    if len(STATE["follows"]) != before:
+                        _persist("follows", STATE["follows"])
+            res["follows"] = STATE["follows"]
+        return self._json(res)
+
+    def _api_like(self) -> None:
+        """Like a release: record it in the local Liked list. (The frontend
+        separately mirrors it to the Bandcamp wishlist when signed in.)"""
+        body = self._read_body()
+        url = str(body.get("url") or "").strip()
+        if not url:
+            return self._json({"ok": False, "error": "missing url"}, 400)
+        if len(url) > MAX_URL_LEN:
+            return self._json({"ok": False, "error": "url too long"}, 400)
+        item = {"url": url, "title": body.get("title") or "",
+                "artist": body.get("artist") or "", "item_id": body.get("item_id"),
+                "item_type": body.get("item_type"), "band_id": body.get("band_id"),
+                "genre_id": body.get("genre_id"), "album": body.get("album") or "",
+                "stream": body.get("stream") or "", "artistUrl": body.get("artistUrl") or "",
+                "art_id": body.get("art_id")}
+        with _STATE_LOCK:
+            coll = STATE["collection"]
+            if body.get("action") == "remove":
+                coll = [c for c in coll if c.get("url") != url]
+                STATE["collection"] = coll
+                _persist("collection", coll)
+                return self._json({"ok": True, "liked": False,
+                                   "collection_count": len(coll), "collection": coll})
+
+            if not any(c.get("url") == url for c in coll):
+                coll.append(item)
+                STATE["collection"] = coll
+                _persist("collection", coll)
+
+        return self._json({"ok": True, "liked": True,
+                    "collection_count": len(coll), "collection": coll})
+
+    def _read_body(self) -> dict:
+        """The POST body as a JSON object ({} if empty/invalid/not an object).
+        do_POST reads (and size-caps) the raw bytes once; fall back to reading
+        here, still capped, if called outside that path."""
+        raw = getattr(self, "_raw_body", None)
+        if raw is None:
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                return {}
+            if n <= 0 or n > MAX_BODY:
+                return {}
+            raw = self.rfile.read(n)
+            self._raw_body = raw
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as e:
+            _log(f"bad JSON body on {self.path}: {e}")
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _api_exclusions(self) -> None:
+        body = self._read_body()
+        action = body.get("action")
+        value = (body.get("value") or "").strip()
+        with _STATE_LOCK:
+            cur = STATE["exclusions"]
+            if action == "add" and value:
+                kind = body.get("kind") or "artist"
+                label = (body.get("label") or value).strip()
+                if not any(e["match"] == value and e["kind"] == kind for e in cur):
+                    cur.append({"kind": kind, "match": value, "label": label})
+            elif action == "remove":
+                cur = [e for e in cur if e.get("match") != value]
+            elif action == "clear":
+                cur = []
+            STATE["exclusions"] = cur
+            _persist("exclusions", cur)
+        self._json({"ok": True, "exclusions": cur})
+
+    # -- static ------------------------------------------------------------- #
+    def _serve_file(self, rel: str, ctype: str) -> None:
+        full = os.path.join(WEB_DIR, rel)
+        if not os.path.isfile(full):
+            return self._send(404, b"not found", "text/plain")
+        with open(full, "rb") as f:
+            self._send(200, f.read(), ctype)
+
+    # -- API: search -------------------------------------------------------- #
+    def _api_search(self, q: dict) -> None:
+        def g(name, default=""):
+            v = q.get(name, [default])
+            return v[0] if v else default
+
+        tags = [t for t in g("tags")[:1024].split(",") if t.strip()][:16]
+        slice_ = g("slice", "new")
+        max_results = _qint(q, "max", 40, 1, 100)
+        verify = g("verify", "0") in ("1", "true", "on")
+        include_paid = g("free_only", "1") not in ("1", "true", "on")
+        cursor = (g("cursor", "*") or "*")[:1024]
+        geoname = _qint(q, "geoname", 0, 0, 2**31 - 1) or None
+        cookie = BROWSER.cookie_header or None
+        # smart=1 (free-only): fan the tags out across free co-tags
+        # ("free-download", "name-your-price", ...) — ~10x the free hit rate.
+        if (not include_paid and tags and freefinds is not None
+                and g("smart", "0") in ("1", "true", "on")):
+            try:
+                rows = freefinds.smart_search(
+                    tags, slice_=slice_ if slice_ in freefinds.VALID_SLICES else "top",
+                    max_results=max_results, geoname=geoname, cookie=cookie,
+                    heard=set(store.played_releases()) if store else set())
+                excl = STATE["exclusions"]
+                if excl:
+                    rows = [r for r in rows if not _excluded_track(
+                        {"releaseUrl": r.get("url"), "artist": r.get("artist"),
+                         "artistUrl": r.get("label_url")}, excl)]
+                return self._json({"ok": True, "count": len(rows), "cursor": None,
+                                   "smart": True, "results": rows})
+            except Exception as e:  # noqa: BLE001 — fall back to the plain scan
+                _log(f"search smart: {e}")
+        try:
+            rels, next_cursor = bot.search_page(
+                tags=tags,
+                # "rec" was removed by Bandcamp (DiscoverWebException) -> "top".
+                slice_=slice_ if slice_ in ("top", "new", "rand") else
+                ("top" if slice_ == "rec" else "new"),
+                category_id=0, max_results=max_results,
+                free_only=not include_paid, cookie=cookie, cursor=cursor,
+                geoname_id=geoname, max_pages=20)
+            excl = STATE["exclusions"]
+            if excl:
+                rels = [r for r in rels if not _is_excluded(r, excl)]
+            if verify:
+                rels = [bot.verify(r, cookie=cookie) for r in rels]
+                rels = [r for r in rels if r.verified_free is not False]
+            self._json({"ok": True, "count": len(rels), "cursor": next_cursor,
+                        "results": [asdict(r) for r in rels]})
+        except Exception as e:  # noqa: BLE001 — upstream/network failure
+            _log(f"search: {e}")
+            self._json({"ok": False, "error": str(e)}, 502)
+
+    # -- API: free finds ---------------------------------------------------- #
+    def _api_freefinds(self, q: dict) -> None:
+        """Free / NYP dance finds (see app/freefinds.py). Backward compatible:
+        `rot` (now an offset into the pool's served order) + `max`, returning
+        `results` and `cursor`. New optional params: pack, slice, mode,
+        bucket/include, verify, budget, geoname, deep, per_label, refresh,
+        packs=1 (list packs)."""
+        if freefinds is None:
+            return self._json({"ok": False, "error": "freefinds unavailable",
+                               "results": []}, 503)
+        if _qstr(q, "packs", maxlen=4) in ("1", "true"):
+            return self._json({"ok": True, "packs": freefinds.packs(),
+                               "default": freefinds.DEFAULT_PACK,
+                               "slices": list(freefinds.VALID_SLICES)})
+        try:
+            offset = _qint(q, "cursor", _qint(q, "rot", 0, 0, 10**6), 0, 10**6)
+            max_results = _qint(q, "max", 60, 10, 120)
+            pack = (_qstr(q, "pack", maxlen=40) or _qstr(q, "genre", maxlen=40)
+                    or freefinds.DEFAULT_PACK).lower()
+            if pack not in freefinds.GENRE_PACKS and pack != freefinds.DANCE_ALL:
+                pack = freefinds.DEFAULT_PACK
+            surprise = _qstr(q, "mode", maxlen=16).lower() in ("surprise", "random")
+            bucket = _qstr(q, "bucket", "curated", 16).lower()
+            if "mass_upload" in _qstr(q, "include", maxlen=64).lower().split(","):
+                bucket = "all"
+            refresh = _qstr(q, "refresh", maxlen=4) in ("1", "true")
+            cookie, fan_id, _ident = _session()
+            owned = _owned_ids(cookie, fan_id) if cookie else set()
+            heard = set(store.played_releases()) if (
+                store and _qstr(q, "hide_heard", "1", 4) not in ("0", "false")) else set()
+            excl = STATE["exclusions"]
+
+            def excluded(it):
+                return bool(excl) and _excluded_track(
+                    {"releaseUrl": it.get("url"), "artist": it.get("artist"),
+                     "artistUrl": it.get("label_url")}, excl)
+
+            res = freefinds.find(
+                pack=pack, slice_=_qstr(q, "slice", "top", 8).lower(),
+                max_results=max_results, offset=offset, bucket=bucket,
+                budget=_qint(q, "budget", freefinds.DEFAULT_BUDGET, 1, freefinds.MAX_BUDGET),
+                geoname=_qint(q, "geoname", 0, 0, 2**31 - 1) or None,
+                deep=_qstr(q, "deep", maxlen=4) in ("1", "true"),
+                refresh=refresh or (surprise and offset == 0), surprise=surprise,
+                per_label=_qint(q, "per_label", 2, 0, 20),
+                owned=owned, heard=heard, excluded=excluded,
+                verify=_qint(q, "verify", 0, 0, 12),
+                verify_fn=lambda u: bot.release_free_status(
+                    u, cookie=BROWSER.cookie_header or None),
+                cookie=BROWSER.cookie_header or None)
+            self._json(res)
+        except Exception as e:  # noqa: BLE001 — upstream/network failure
+            _log(f"freefinds: {e}")
+            self._json({"ok": False, "error": str(e), "results": []}, 502)
+
+    # -- API: download ------------------------------------------------------ #
+    def _api_follows(self) -> None:
+        """Followed artists. A download auto-follows the track's artist (called
+        from the UI), and this also supports manual add / remove / clear."""
+        body = self._read_body()
+        action = body.get("action")
+        added = False
+        with _STATE_LOCK:
+            follows = STATE["follows"]
+            if action == "add":
+                tr = body.get("track") or {}
+                artist = (tr.get("artist") or "").strip()
+                if artist:
+                    key = (tr.get("artistUrl") or artist).strip().lower()
+                    hit = next((f for f in follows if _follow_key(f) == key), None)
+                    if hit is None:
+                        follows.insert(0, {
+                            "artist": artist,
+                            "artistUrl": tr.get("artistUrl") or "",
+                            "art_id": tr.get("art_id"),
+                            "band_id": tr.get("band_id"),
+                            "added": int(time.time()),
+                            "source": tr.get("source") or "download",
+                        })
+                        added = True
+                    else:  # backfill metadata that may now be available
+                        for k in ("artistUrl", "art_id", "band_id"):
+                            if not hit.get(k) and tr.get(k):
+                                hit[k] = tr.get(k)
+                    _persist("follows", follows)
+            elif action == "remove":
+                key = (body.get("key") or "").strip().lower()
+                follows[:] = [f for f in follows if _follow_key(f) != key]
+                _persist("follows", follows)
+            elif action == "clear":
+                follows[:] = []
+                _persist("follows", follows)
+        return self._json({"ok": True, "added": added, "follows": STATE["follows"]})
+
+    def _api_event(self) -> None:
+        """Record an in-app engagement event (play/complete/skip/like/download/
+        playlist/tag/dislike) used to personalize My Feed. Best-effort — a store
+        hiccup or unknown kind never fails the request."""
+        body = self._read_body()
+        kind = (body.get("kind") or "").strip()
+        track = body.get("track")
+        if store and isinstance(track, dict):
+            try:
+                store.record_event(kind, track, completion=body.get("completion"))
+            except Exception as e:  # noqa: BLE001
+                _log(f"record_event: {e}")
+        return self._json({"ok": True})
+
+    def _api_download(self, q: dict) -> None:
+        """Manual download: resolve the release's Bandcamp download page so the
+        UI can open it for the user to download there. Automatic in-app
+        downloading was removed — the app never fetches files itself."""
+        url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
+        if not url:
+            return self._json({"ok": False, "error": "missing url"}, 400)
+        if not _host_allowed(url):
+            return self._json({"ok": False, "error": "forbidden host"}, 400)
+        links = bot.download_links(url, cookie=BROWSER.cookie_header or None)
+        page = links.get("download_page") or url
+        title = links.get("title") or url.rsplit("/", 1)[-1]
+        return self._json({"ok": True, "manual": True, "download_page": page,
+                           "release_url": url, "title": title})
+
+
+
+def _guess_type(path: str) -> str:
+    return {
+        ".css": "text/css", ".js": "text/javascript",
+        ".html": "text/html; charset=utf-8", ".svg": "image/svg+xml",
+        ".png": "image/png", ".ico": "image/x-icon",
+    }.get(os.path.splitext(path)[1], "application/octet-stream")
+
+
+def _free_port(preferred: int = 8777) -> int:
+    for port in ((preferred, 0) if preferred else (0,)):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", port))
+            p = s.getsockname()[1]
+            s.close()
+            return p
+        except OSError:
+            continue
+    return 0
+
+
+def start_server(port: int = 8777):
+    """Create and bind the HTTP server; return (httpd, port). Does not block,
+    and does not open any UI window — the caller decides (CLI vs native app)."""
+    # Initialize the local tags database once at startup.
+    if store is not None:
+        try:
+            store.init_db()
+        except Exception as e:  # noqa: BLE001 — degrade gracefully if the db can't open
+            _log(f"store.init_db failed: {e}")
+    # Restore the persisted login cookie so authenticated reads/downloads work
+    # across restarts (the visible-browser login may not be up at startup).
+    if account is not None:
+        try:
+            sess = account.load_session()
+            if sess and sess.get("cookie"):
+                BROWSER.cookie_header = sess["cookie"]
+        except Exception as e:  # noqa: BLE001 — start signed-out
+            _log(f"session restore failed: {e}")
+    # Pick unfinished downloads back up (and keep waiting for emailed links).
+    if DL is not None:
+        try:
+            n = DL.restore()
+            if n:
+                _log(f"resuming {n} download(s) from before the restart")
+        except Exception as e:  # noqa: BLE001
+            _log(f"restoring downloads failed: {e!r}")
+    p = _free_port(port)
+    global _SERVER_PORT
+    _SERVER_PORT = p
+    httpd = ThreadingHTTPServer(("127.0.0.1", p), Handler)
+    return httpd, p
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8777)
+    ap.add_argument("--no-open", action="store_true")
+    args = ap.parse_args(argv)
+
+    httpd, port = start_server(args.port)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"Bandcamp Digger running at {url}", file=sys.stderr)
+
+    if not args.no_open:   # dev mode: the UI in the default browser
+        threading.Thread(target=lambda: (time.sleep(0.6), webbrowser.open(url)),
+                         daemon=True).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

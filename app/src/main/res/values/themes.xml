@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.BCD" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bcd_bg</item>
+        <item name="android:statusBarColor">@color/bcd_bg</item>
+        <item name="android:navigationBarColor">@color/bcd_bg</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0c0c0e" />
+<script>try{if(window.BcdNative||/Android/i.test(navigator.userAgent))document.documentElement.classList.add("is-android");}catch(e){}</script>
+<title>Bandcamp Digger</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<div class="app">
+  <div class="side-scrim" id="sideScrim" aria-hidden="true"></div>
+  <!-- SIDEBAR -->
+  <aside class="side" id="sidePanel" aria-label="Library and stations">
+    <div class="brand"><img src="/logo.svg" alt="" aria-hidden="true"><div><b>Bandcamp Digger</b><div class="s">crate-digging player · <span id="appVer">…</span></div></div></div>
+
+    <div class="account" id="account"></div>
+
+    <div class="navsec">
+      <h3>Listen</h3>
+      <div class="navitem" id="navMyFeed"></div>
+      <div class="navitem" id="navForYou"></div>
+      <div class="navitem" id="navDig"></div>
+      <div class="navitem" id="navFanFeed"></div>
+      <div class="navitem" id="navFreeFinds"></div>
+      <div class="navitem" id="navSearch"></div>
+      <div class="navitem" id="navSets"></div>
+      <div class="navitem" id="navSurprise"></div>
+    </div>
+
+    <div class="navsec">
+      <h3>Stations</h3>
+      <div id="stationNav"></div>
+      <div id="myStationNav"></div>
+      <div class="navitem small accentnav" id="navCreateStation">New station</div>
+    </div>
+
+    <div class="navsec">
+      <h3>Library</h3>
+      <div class="navitem" id="navFollowing"></div>
+      <div class="navitem" id="navLiked"></div>
+      <div class="navitem" id="navListened"></div>
+      <div class="navitem" id="navCart"></div>
+      <div class="navitem" id="navHistory"></div>
+      <div id="myBandcampNav"></div>
+      <div id="playlistNav"></div>
+      <div class="addpl"><input id="newPlName" placeholder="New playlist" aria-label="New playlist name" /><button type="button" id="newPlBtn" title="Create playlist" aria-label="Create playlist"></button></div>
+    </div>
+
+    <div class="navsec">
+      <h3>Tags</h3>
+      <div id="tagNav"></div>
+    </div>
+  </aside>
+
+  <!-- MAIN -->
+  <main class="main">
+    <div class="topbar">
+      <button type="button" class="pill icon" id="sideBtn" title="Hide sidebar (B)" aria-label="Hide sidebar" aria-controls="sidePanel" aria-pressed="false"></button>
+      <button type="button" class="pill" id="backBtn" title="Back" aria-label="Back" style="display:none"></button>
+      <div class="search" role="search"><span id="searchIc" aria-hidden="true"></span><input id="q" type="search" aria-label="Search Bandcamp (press / to focus)" placeholder="Search artists, labels, releases, fans…  ( / )" autocomplete="off" /></div>
+      <div class="seg" id="scope" role="group" aria-label="Release scope" title="Show all releases, or only free / name-your-price">
+        <button type="button" data-v="all">All</button><button type="button" data-v="free">Free</button>
+      </div>
+      <div class="pills">
+        <button type="button" class="pill" id="filtToggle" aria-controls="filters" aria-expanded="false" title="Search filters"><span class="lbl">Filters</span></button>
+        <button type="button" class="pill" id="themeBtn" title="Toggle black &amp; white theme" aria-label="Black &amp; white theme"></button>
+        <button type="button" class="pill" id="exclBtn" title="Hidden artists &amp; releases" aria-label="Hidden artists &amp; releases"><span id="exclN">0</span></button>
+        <button type="button" class="pill" id="dlBtn" title="Downloads" aria-label="Downloads" aria-controls="dlPanel" aria-expanded="false"></button>
+        <button type="button" class="pill icon" id="moreBtn" title="More" aria-label="More options" aria-haspopup="menu"></button>
+        <button type="button" class="pill" id="helpBtn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"></button>
+      </div>
+    </div>
+    <div class="content">
+      <div class="hero" id="hero">
+        <div class="big" id="heroIcon"></div>
+        <div class="herotxt"><div class="kicker" id="heroKicker"></div><h1 id="heroTitle">Bandcamp Digger</h1><p id="heroSub">Pick a station or hit Surprise me.</p>
+          <div class="heroacts"><button class="play-all" id="playAll" style="display:none">Play all</button><span id="heroActs"></span><button type="button" class="btn heardbtn" id="heardBtn" style="display:none" aria-pressed="false"></button><button type="button" class="btn fltbtn" id="fltBtn" style="display:none" aria-pressed="false"></button></div></div>
+      </div>
+      <div class="toolbar" id="toolbar"></div>
+      <div class="filters" id="filters">
+        <div><label for="fTags">Genres (comma)</label><input id="fTags" placeholder="ambient, techno"></div>
+        <div><label for="fSlice">Sort</label><select id="fSlice"><option value="new">Newest</option><option value="top">Best-selling</option><option value="rec">Recommended</option><option value="rand">Random</option></select></div>
+        <div><label for="fGeo">Dig location</label><select id="fGeo"><option value="0" selected>Anywhere</option><option value="2950159">Berlin</option><option value="4990729">Detroit</option><option value="2643743">London</option><option value="1850147">Tokyo</option><option value="4887398">Chicago</option><option value="2988507">Paris</option><option value="5128581">New York</option><option value="5368361">Los Angeles</option><option value="2759794">Amsterdam</option><option value="2654675">Bristol</option><option value="2643123">Manchester</option><option value="2267057">Lisbon</option><option value="2648579">Glasgow</option></select></div>
+        <div><label for="fLoc">Locations (any)</label><input id="fLoc" placeholder="Berlin, Japan"></div>
+        <div><label for="fYearAdd">Years (any)</label><input id="fYearAdd" placeholder="add 2024 or 2020-2022"><div id="yearChips" class="yearchips"></div></div>
+        <div><label for="fMinT">Min tracks</label><input id="fMinT" type="number" min="0" placeholder="—"></div>
+        <div><label for="fMax">Fetch</label><select id="fMax"><option>40</option><option selected>60</option><option>100</option></select></div>
+        <div class="chk"><label style="text-transform:none"><input type="checkbox" id="fShuffle" checked> Shuffle</label>
+          <label style="text-transform:none"><input type="checkbox" id="fPrev" checked> Has preview</label></div>
+      </div>
+      <div class="chips" id="chips"></div>
+      <div class="rows" id="rows"></div>
+      <div class="sr-only" id="srStatus" role="status" aria-live="polite"></div>
+    </div>
+  </main>
+
+  <!-- PLAYER -->
+  <div class="player" role="region" aria-label="Player">
+    <button type="button" class="iconbtn" id="npClose" title="Close player" aria-label="Close now playing"></button>
+    <div class="ptop">
+    <div class="np"><img id="npArt" src="/logo.svg" alt=""><div class="m" aria-live="polite"><div class="t" id="npTitle">Nothing playing</div><div class="a" id="npArtist">—</div><div class="al" id="npAlbum"></div><div class="npprice" id="npPrice"></div></div><button type="button" id="npTracks" class="iconbtn" title="Show all tracks on this album" aria-label="Show all tracks on this album" aria-haspopup="menu"></button><button type="button" id="npSup" class="iconbtn" title="Who bought this — explore supporters" aria-label="Explore supporters of this release"></button><button type="button" id="npCopy" class="iconbtn" title="Copy release name (Artist - Release)" aria-label="Copy release name"></button><button type="button" id="npShare" class="iconbtn" title="Share this track" aria-label="Share this track"></button></div>
+    <div class="pcenter">
+      <div class="pbtns">
+        <button type="button" class="tog" id="bShuffle" title="Shuffle" aria-label="Shuffle" aria-pressed="false"></button>
+        <button type="button" id="bPrev" title="Previous (J / ←)" aria-label="Previous track"></button>
+        <button type="button" class="main" id="bPlay" title="Play (Space)" aria-label="Play"></button>
+        <button type="button" id="bNext" title="Next (K / →)" aria-label="Next track"></button>
+        <button type="button" class="tog" id="bRepeat" title="Repeat queue" aria-label="Repeat queue" aria-pressed="false"></button>
+      </div>
+    </div>
+    <div class="pright">
+      <button type="button" class="buy" id="npBuy" title="Buy / support on Bandcamp" aria-label="Buy / support on Bandcamp">Buy</button>
+      <button type="button" class="dl" id="npDl" title="Download this track (paid ones save an [LQ] preview)" aria-label="Download this track">Download</button><button type="button" class="dl" id="npDlRel" title="Download the whole release (paid ones save [LQ] previews)" aria-label="Download the whole release">Release</button>
+      <button type="button" id="muteBtn" class="iconbtn" title="Mute / unmute (M)" aria-label="Mute" aria-pressed="false" style="padding:4px"></button>
+      <div class="vol" id="vol" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" aria-valuenow="85" aria-valuetext="85%"><div class="vf" id="vf" style="width:85%"></div></div>
+    </div>
+    </div>
+    <div class="pbar"><button type="button" class="iconbtn" id="npDislike" title="Dislike — exclude this release &amp; skip" aria-label="Dislike: hide this release and skip"></button><button type="button" class="iconbtn lk" id="npLike" title="Like — add to your wishlist (L)" aria-label="Like" aria-pressed="false"></button><span class="tm" id="tCur" aria-hidden="true">0:00</span>
+      <div class="seek" id="seek" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0:00"><canvas id="wave" aria-hidden="true"></canvas><div class="buf" id="buf" aria-hidden="true"></div><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>
+      <span class="tm" id="tDur" aria-hidden="true">0:00</span>
+      <span class="buflbl" id="bufLbl" aria-live="polite"></span><button type="button" class="skimbadge" id="skimBadge" title="Skim mode is on — click to turn off (S)"></button>
+      <button type="button" class="iconbtn" id="waveToggle" title="Toggle waveform" aria-label="Waveform" aria-pressed="false"></button></div>
+  </div>
+</div>
+
+<!-- modals -->
+<div class="modal" id="exclModal"><div class="box" role="dialog" aria-modal="true" aria-labelledby="exclTitle">
+  <h2 id="exclTitle">Hidden artists &amp; releases</h2><p>These never appear anywhere in the app. Add an artist name or a Bandcamp URL.</p>
+  <div style="display:flex;gap:8px;margin-bottom:12px"><input id="exclInput" placeholder="artist or bandcamp url" aria-label="Artist name or Bandcamp URL to hide"><button type="button" class="go" id="exclAdd">Add</button></div>
+  <div id="exclList" style="max-height:260px;overflow:auto"></div>
+  <div style="display:flex;justify-content:space-between;margin-top:16px"><button type="button" class="ghost" id="exclClear">Clear all</button><button type="button" class="ghost" id="exclClose">Close</button></div>
+</div></div>
+
+<div class="modal" id="stationModal"><div class="box" role="dialog" aria-modal="true" aria-labelledby="stTitle">
+  <h2 id="stTitle">New station</h2>
+  <p style="color:var(--muted);font-size:13px;margin:0 0 16px">A station is a saved set of filters. Leave fields blank to not filter on them.</p>
+  <div style="display:flex;flex-direction:column;gap:10px">
+    <div><label for="stName">Name</label><input id="stName" placeholder="e.g. Rainy Berlin Ambient"></div>
+    <div><label for="stTags">Genres (comma-separated)</label><input id="stTags" placeholder="deep-house, minimal  (all must match)"></div>
+    <div style="display:flex;gap:10px">
+      <div style="flex:1"><label for="stSlice">Sort</label>
+        <select id="stSlice" style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px 11px;font-size:13px;outline:none;margin-top:3px">
+          <option value="new">Newest</option><option value="top">Best-selling</option><option value="rec">Recommended</option><option value="rand">Random</option></select></div>
+      <div style="flex:1"><label for="stMinT">Min tracks</label><input id="stMinT" type="number" min="0" placeholder="—"></div>
+    </div>
+    <div style="display:flex;gap:10px">
+      <div style="flex:1"><label for="stLoc">Locations (any, comma)</label><input id="stLoc" placeholder="Berlin, Japan"></div>
+      <div style="flex:1"><label for="stYears">Years (e.g. 2024, 2020-2022)</label><input id="stYears" placeholder="2024, 2025"></div>
+    </div>
+  </div>
+  <div style="display:flex;justify-content:space-between;margin-top:18px">
+    <button type="button" class="ghost" id="stClose">Cancel</button><button type="button" class="go" id="stSave">Create &amp; play</button>
+  </div>
+</div></div>
+<div class="modal" id="helpModal"><div class="box helpbox" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+  <h2 id="helpTitle">Keyboard shortcuts</h2>
+  <p>Shortcuts are ignored while you’re typing in a field.</p>
+  <div id="helpList"></div>
+  <div style="display:flex;justify-content:flex-end;margin-top:16px"><button type="button" class="ghost" id="helpClose">Close</button></div>
+</div></div>
+<div class="dlpanel" id="dlPanel" role="dialog" aria-label="Downloads"></div>
+<div class="modal" id="dlModal"><div class="box dlbox" role="dialog" aria-modal="true" aria-labelledby="dlTitle">
+  <h2 id="dlTitle">Download settings</h2>
+  <p id="dlIntro"></p>
+  <div class="dlgrid">
+    <div class="full"><label for="dlFolder">Download folder</label><div class="row2"><input id="dlFolder" placeholder="~/Music/Bandcamp Digger"><button type="button" class="ghost" id="dlOpenFolder" title="Open it in Finder">Open</button></div></div>
+    <div><label for="dlFormat">Format</label><select id="dlFormat"></select></div>
+    <div class="chkcell"><label class="inline"><input type="checkbox" id="dlUnzip" checked> Unzip albums</label></div>
+    <div class="full sep">Bandcamp asks for these on name-your-price and email-only releases</div>
+    <div class="full"><label for="dlEmail">Email</label><input id="dlEmail" type="email" placeholder="you@example.com" autocomplete="email"></div>
+    <div><label for="dlCountry">Country</label><input id="dlCountry" list="dlCountries" placeholder="e.g. Romania" autocomplete="country-name"></div>
+    <div><label for="dlZip">Postcode</label><input id="dlZip" placeholder="e.g. 010101" autocomplete="postal-code"></div>
+  </div>
+  <details id="dlInbox" class="dlinbox"><summary>Download emailed links automatically (optional)</summary>
+    <p class="hint">On name-your-price releases Bandcamp emails you the download link. Connect that inbox and the app opens Bandcamp’s email and downloads the file for you, with nothing to click.</p>
+    <div class="dlgrid">
+      <div class="full"><label for="dlImapUser">Inbox address</label><input id="dlImapUser" type="email" placeholder="the address Bandcamp emails" autocomplete="off"></div>
+      <div class="full"><label for="dlImapPw">App password <span class="lblnote">not your normal email password</span></label><input id="dlImapPw" type="password" autocomplete="new-password" spellcheck="false"></div>
+    </div>
+    <div class="howto" id="dlHowto"></div>
+    <details class="adv"><summary>Advanced</summary><div style="margin-top:8px"><label for="dlImapHost">IMAP server</label><input id="dlImapHost" placeholder="filled in for you (e.g. imap.gmail.com)"></div></details>
+    <div class="row2 inboxrow"><span id="dlInboxStatus" class="dlstatus" role="status"></span><button type="button" class="ghost" id="dlTest">Test connection</button></div>
+  </details>
+  <datalist id="dlCountries"><option value="Romania"><option value="United States"><option value="United Kingdom"><option value="Germany"><option value="France"><option value="Netherlands"><option value="Belgium"><option value="Italy"><option value="Spain"><option value="Portugal"><option value="Poland"><option value="Austria"><option value="Switzerland"><option value="Sweden"><option value="Norway"><option value="Denmark"><option value="Finland"><option value="Ireland"><option value="Czech Republic"><option value="Hungary"><option value="Bulgaria"><option value="Greece"><option value="Moldova"><option value="Canada"><option value="Australia"><option value="New Zealand"><option value="Japan"><option value="Brazil"><option value="Mexico"><option value="Argentina"><option value="South Africa"></datalist>
+  <div style="display:flex;justify-content:space-between;margin-top:18px"><button type="button" class="ghost" id="dlCancel">Cancel</button><button type="button" class="go" id="dlSave">Save</button></div>
+</div></div>
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+<audio id="audio"></audio>
+
+<script src="/icons/icons.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

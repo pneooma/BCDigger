@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""
+Bandcamp Bot — find free & name-your-price releases on Bandcamp.
+
+Uses Bandcamp's public discovery API to surface albums whose minimum price is
+$0 (i.e. you can legitimately download them for free / "name your price").
+Optionally verifies each hit against the album's own embedded data and emits
+the results as a table, JSON, or CSV.
+
+No third-party dependencies — Python 3.9+ standard library only.
+
+Examples:
+    python3 bandcamp_bot.py --tag ambient --max 25
+    python3 bandcamp_bot.py --tag "hip-hop" --slice new --verify --format csv > free.csv
+    python3 bandcamp_bot.py --tag electronic --tag techno --max 50 --format json
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import email.utils
+import html
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, asdict, field
+from typing import Iterator
+
+DISCOVER_URL = "https://bandcamp.com/api/discover/1/discover_web"
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+PAGE_SIZE = 60  # max the discover endpoint reliably returns per call
+MAX_SCAN_PAGES = 12  # per call: bound pagination so sparse-free genres don't hammer the API (rate-limit safety)
+MAX_HTTP_TRIES = 4   # initial attempt + up to 3 retries on 429 / 5xx
+
+
+@dataclass
+class Release:
+    title: str
+    artist: str
+    url: str
+    label_url: str
+    genre_id: int | None
+    location: str
+    release_date: str
+    track_count: int | None
+    min_price: float           # suggested/minimum price in dollars (0 == free-able)
+    currency: str
+    preview_stream: str | None  # mp3-128 stream of the featured track, for previewing
+    genre: str = ""             # human genre name when known
+    item_id: int | None = None
+    band_id: int | None = None
+    duration: float | None = None
+    item_type: str = "a"        # "a" album or "t" track
+    art_id: int | None = None   # bandcamp image id for cover art
+    feat_title: str = ""        # featured track's real title (may differ from release title)
+    # populated only when authenticated:
+    is_owned: bool | None = None
+    is_wishlisted: bool | None = None
+    # 4-digit release year parsed from release_date (year filter uses this)
+    year: int | None = None
+    # filled in only when --verify is used:
+    verified_free: bool | None = None
+    requires_email: bool | None = None
+
+    @property
+    def is_free(self) -> bool:
+        return self.min_price == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# HTTP helpers
+# --------------------------------------------------------------------------- #
+def _headers(cookie: str | None = None, extra: dict | None = None) -> dict:
+    h = {"User-Agent": USER_AGENT}
+    if cookie:
+        h["Cookie"] = cookie
+    if extra:
+        h.update(extra)
+    return h
+
+
+class _RateLimiter:
+    """Min-interval throttle shared across all bandcamp_bot HTTP calls.
+    Guarantees >= 1/rate seconds between requests; thread-safe so the
+    feed builder's background threads don't hammer Bandcamp at once."""
+    def __init__(self, rate: float = 2.0):
+        self.min_interval = 1.0 / rate if rate > 0 else 0.0
+        self._next_allowed = 0.0
+        import threading
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        if self.min_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            wait = self._next_allowed - now
+            if wait > 0:
+                time.sleep(wait)
+                now = time.monotonic()
+            self._next_allowed = now + self.min_interval
+
+
+# ~2 req/s: polite to Bandcamp's undocumented endpoints; backoff handles bursts.
+_LIMITER = _RateLimiter(2.0)
+
+
+def _backoff(attempt: int, http_err: "urllib.error.HTTPError | None" = None) -> None:
+    """Exponential backoff (0.5s, 1s, 2s, ...), honoring Retry-After on 429/503."""
+    delay = 0.5 * (2 ** attempt)
+    if http_err is not None:
+        try:
+            ra = http_err.headers.get("Retry-After") if http_err.headers else None
+            if ra:
+                delay = min(max(delay, float(ra)), 60.0)  # cap hostile values
+        except (TypeError, ValueError):
+            pass
+    time.sleep(delay)
+
+
+def _post_json(url: str, payload: dict, timeout: int = 30,
+               cookie: str | None = None) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    for attempt in range(MAX_HTTP_TRIES):
+        _LIMITER.acquire()
+        req = urllib.request.Request(
+            url, data=data,
+            headers=_headers(cookie, {"Content-Type": "application/json"}),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
+                _backoff(attempt, e)
+                continue
+            raise
+        except urllib.error.URLError:
+            if attempt < MAX_HTTP_TRIES - 1:
+                _backoff(attempt)
+                continue
+            raise
+
+
+def _get_text(url: str, timeout: int = 30, cookie: str | None = None) -> str:
+    for attempt in range(MAX_HTTP_TRIES):
+        _LIMITER.acquire()
+        req = urllib.request.Request(url, headers=_headers(cookie))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
+                _backoff(attempt, e)
+                continue
+            raise
+        except urllib.error.URLError:
+            if attempt < MAX_HTTP_TRIES - 1:
+                _backoff(attempt)
+                continue
+            raise
+
+
+def fetch_identity(cookie: str) -> dict:
+    """Return the logged-in fan's identity using session cookies, or not-logged-in."""
+    try:
+        data = json.loads(
+            _get_text("https://bandcamp.com/api/fan/2/collection_summary", cookie=cookie)
+        )
+    except Exception:  # noqa: BLE001
+        return {"logged_in": False}
+    fan_id = data.get("fan_id")
+    cs = data.get("collection_summary") or {}
+    if fan_id:
+        return {
+            "logged_in": True,
+            "fan_id": fan_id,
+            "username": cs.get("username"),
+            "name": cs.get("name"),
+            "url": cs.get("url"),
+            "owned_count": len(cs.get("tralbum_lookup") or {}),
+        }
+    # Fallback: parse the homepage pagedata for an identity (some sessions don't
+    # surface via collection_summary immediately after login).
+    try:
+        page = _get_text("https://bandcamp.com/", cookie=cookie)
+        m = re.search(r'"fan_id":\s*(\d+)', page)
+        name = re.search(r'"name":\s*"([^"]+)"\s*,\s*"username"', page)
+        uname = re.search(r'"username":\s*"([^"]+)"', page)
+        if m and ("login" not in page[:200].lower()):
+            return {"logged_in": True, "fan_id": int(m.group(1)),
+                    "username": uname.group(1) if uname else None,
+                    "name": name.group(1) if name else None}
+    except Exception:  # noqa: BLE001
+        pass
+    return {"logged_in": False}
+
+
+def album_tracks(url: str, cookie: str | None = None) -> dict:
+    """Return every track of a release with its preview stream, for playback."""
+    out: dict = {"ok": False, "artist": "", "label": "", "title": "",
+                 "tracks": [], "error": ""}
+    try:
+        page = _get_text(url, cookie=cookie)
+    except Exception as e:  # noqa: BLE001
+        out["error"] = str(e)
+        return out
+    m = _TRALBUM_RE.search(page)
+    if not m:
+        out["error"] = "no album data"
+        return out
+    try:
+        j = json.loads(html.unescape(m.group(1)))
+    except json.JSONDecodeError:
+        out["error"] = "could not parse album data"
+        return out
+    cur = j.get("current") or {}
+    out["artist"] = j.get("artist") or ""
+    out["label"] = cur.get("label") or j.get("label") or ""
+    out["title"] = cur.get("title") or ""
+    # Identity (for supporters / wishlist) + genre tags from the JSON-LD block.
+    out["item_id"] = cur.get("id") or j.get("id")
+    out["item_type"] = "t" if str(j.get("item_type") or cur.get("type") or "a").startswith("t") else "a"
+    out["band_id"] = cur.get("band_id")
+    out["art_id"] = j.get("art_id")
+    out["tags"] = []
+    ml = re.search(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', page, re.S)
+    if ml:
+        try:
+            kw = json.loads(ml.group(1)).get("keywords") or []
+            out["tags"] = [str(k).strip().lower().replace(" ", "-") for k in kw if k][:12]
+        except (ValueError, AttributeError):
+            pass
+    for t in (j.get("trackinfo") or []):
+        f = t.get("file") or {}
+        out["tracks"].append({
+            "num": t.get("track_num"),
+            "title": t.get("title"),
+            "duration": t.get("duration"),
+            "stream": f.get("mp3-128"),
+            # the track's own page (buy a single track there)
+            "url": (re.match(r"https?://[^/]+", url).group(0) + t["title_link"])
+                   if t.get("title_link") and re.match(r"https?://[^/]+", url) else None,
+        })
+    out["ok"] = True
+    return out
+
+
+def download_links(album_url: str, cookie: str | None = None) -> dict:
+    """Resolve a release's free/owned download page and per-format file URLs.
+
+    Returns {ok, requires_email, download_page, formats:{fmt:url}, title, error}.
+    Only works for $0 (free / name-your-price) items, or items the account owns.
+    Never bypasses payment for paid releases.
+    """
+    out: dict = {"ok": False, "requires_email": False, "download_page": None,
+                 "formats": {}, "title": "", "error": ""}
+    try:
+        page = _get_text(album_url, cookie=cookie)
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"could not load album page: {e}"
+        return out
+
+    m = _TRALBUM_RE.search(page)
+    if not m:
+        out["error"] = "no album data found"
+        return out
+    try:
+        j = json.loads(html.unescape(m.group(1)))
+    except json.JSONDecodeError:
+        out["error"] = "could not parse album data"
+        return out
+
+    cur = j.get("current") or {}
+    out["title"] = cur.get("title") or ""
+    free_page = j.get("freeDownloadPage")
+    out["requires_email"] = bool(cur.get("require_email"))
+
+    if not free_page:
+        if (cur.get("minimum_price") or 0) > 0:
+            out["error"] = "this release is paid — open it on Bandcamp to purchase"
+        else:
+            out["error"] = ("no free download link available "
+                            "(may require email, or you must own it)")
+        return out
+
+    try:
+        dl_page = _get_text(free_page, cookie=cookie)
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"could not load download page: {e}"
+        return out
+
+    mb = re.search(r'data-blob="(.*?)"', dl_page, re.S)
+    if not mb:
+        out["error"] = "download page had no data"
+        return out
+    try:
+        blob = json.loads(html.unescape(mb.group(1)))
+    except json.JSONDecodeError:
+        out["error"] = "could not parse download page"
+        return out
+
+    items = blob.get("digital_items") or []
+    if not items:
+        out["error"] = "no downloadable items on the page"
+        return out
+    downloads = items[0].get("downloads") or {}
+    out["formats"] = {fmt: info.get("url") for fmt, info in downloads.items()
+                      if info.get("url")}
+    out["download_page"] = free_page
+    out["ok"] = bool(out["formats"])
+    if not out["ok"]:
+        out["error"] = "no format URLs found"
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Discovery
+# --------------------------------------------------------------------------- #
+def _strip_q(url: str) -> str:
+    return (url or "").split("?")[0]
+
+
+def _parse_year(raw_date: str) -> int | None:
+    try:
+        return email.utils.parsedate_to_datetime(raw_date).year
+    except (TypeError, ValueError, OverflowError):
+        m = re.search(r"\b(19|20)\d{2}\b", raw_date or "")
+        return int(m.group(0)) if m else None
+
+
+def _parse_result(r: dict) -> Release:
+    """Parse one discover_web result.
+
+    Bandcamp moved this endpoint to camelCase keys (itemUrl, bandName,
+    playerData.streamUrl, ...) in 2026; older responses used snake_case
+    (item_url, band_name, featured_track.stream_url). Both are accepted.
+    """
+    g = lambda *ks: next((r.get(k) for k in ks if r.get(k) is not None), None)  # noqa: E731
+    price = r.get("price") or {}
+    amount = price.get("amount")
+    # amount is in cents; None means no price info -> treat as unknown (skip later)
+    min_price = (amount / 100.0) if isinstance(amount, (int, float)) else float("nan")
+    if g("isFreeDownload", "is_free_download") is True:
+        min_price = 0.0
+    # Preview: new shape carries a playable track in playerData; old shape in
+    # featured_track.
+    pd = r.get("playerData") or {}
+    ft = r.get("featured_track") or {}
+    stream = pd.get("streamUrl") or ft.get("stream_url")
+    feat_title = pd.get("title") or ft.get("title") or ""
+    raw_date = g("releaseDate", "release_date") or ""
+    img = g("primaryImage", "primary_image") or {}
+    return Release(
+        title=(r.get("title") or "").strip(),
+        artist=(g("albumArtist", "bandName", "band_name", "album_artist") or "").strip(),
+        url=_strip_q(g("itemUrl", "item_url")),
+        label_url=_strip_q(g("bandUrl", "band_url")),
+        genre_id=g("bandGenreId", "band_genre_id"),
+        location=(g("bandLocation", "band_location") or "").strip(),
+        release_date=raw_date.split(" ")[0],
+        year=_parse_year(raw_date),
+        track_count=g("trackCount", "track_count"),
+        min_price=min_price,
+        currency=price.get("currency") or "",
+        preview_stream=stream,
+        item_id=g("itemId", "item_id"),
+        item_type=g("itemType", "item_type") or "a",
+        band_id=g("bandId", "band_id"),
+        duration=pd.get("duration") or ft.get("duration"),
+        art_id=img.get("imageId") or img.get("image_id"),
+        feat_title=feat_title,
+        is_owned=g("isOwned", "is_owned"),
+        is_wishlisted=g("isWishlisted", "is_wishlisted"),
+    )
+
+
+def discover(
+    tags: list[str],
+    slice_: str,
+    category_id: int,
+    max_results: int,
+    free_only: bool = True,
+    page_size: int = PAGE_SIZE,
+    sleep: float = 0.4,
+    verbose: bool = True,
+    cookie: str | None = None,
+) -> Iterator[Release]:
+    """Yield Release objects from the discovery API, paginating until satisfied."""
+    cursor = "*"
+    seen_cursors: set[str] = set()
+    seen: set[str] = set()
+    collected = 0
+    scanned = 0
+    pages = 0
+
+    while collected < max_results:
+        payload = {
+            "category_id": category_id,
+            "tag_norm_names": [t.strip().lower().replace(" ", "-") for t in tags],
+            "slice": slice_,
+            "cursor": cursor,
+            "size": page_size,
+            "include_result_types": ["a"],  # albums only
+        }
+        try:
+            data = _post_json(DISCOVER_URL, payload, cookie=cookie)
+        except urllib.error.HTTPError as e:
+            print(f"[!] discover API HTTP {e.code}: {e.reason}", file=sys.stderr)
+            return
+        except Exception as e:  # noqa: BLE001
+            print(f"[!] discover API error: {e}", file=sys.stderr)
+            return
+        pages += 1
+
+        results = data.get("results") or []
+        if not results:
+            break
+
+        for r in results:
+            scanned += 1
+            rel = _parse_result(r)
+            if rel.min_price != rel.min_price:  # NaN -> no price info
+                continue
+            if free_only and not rel.is_free:
+                continue
+            if rel.url in seen:
+                continue
+            seen.add(rel.url)
+            yield rel
+            collected += 1
+            if collected >= max_results:
+                break
+
+        if verbose:
+            print(
+                f"\r  scanned {scanned} releases, found {collected} free/NYP…",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        cursor = data.get("cursor")
+        if not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+        if pages >= MAX_SCAN_PAGES:
+            print(
+                f"\n[!] discover scan cap hit ({MAX_SCAN_PAGES} pages); "
+                f"stopping with {collected} free/NYP found",
+                file=sys.stderr,
+            )
+            break
+        time.sleep(sleep)
+
+    if verbose:
+        print("", file=sys.stderr)
+
+
+def search_page(tags, slice_, category_id=0, max_results=60, free_only=True,
+                cookie=None, cursor="*", page_size=PAGE_SIZE,
+                geoname_id: int | None = None, max_pages: int = MAX_SCAN_PAGES):
+    """Return (releases, next_cursor): gather up to max_results free releases
+    starting at `cursor`. next_cursor is None when the listing is exhausted, or
+    a token to pass back in to continue paginating from where this left off.
+
+    `slice_` may be any value discover_web accepts: "top", "new" or "rand"
+    (VALIDATED Dec 2026; "rec"/"pop"/"hot" now raise DiscoverWebException). `geoname_id`, when a positive int, filters the discovery feed by
+    location (VALIDATED: discover_web honors `geoname_id`; e.g. Berlin=2950159);
+    when None it is omitted and behavior is unchanged.
+
+    `max_pages` bounds how deep one call paginates (default MAX_SCAN_PAGES);
+    higher surfaces more free from sparse genres at the cost of more requests."""
+    rels = []
+    seen = set()
+    pages = 0
+    while len(rels) < max_results:
+        payload = {
+            "category_id": category_id,
+            "tag_norm_names": [t.strip().lower().replace(" ", "-") for t in tags],
+            "slice": slice_,
+            "cursor": cursor,
+            "size": page_size,
+            "include_result_types": ["a"],
+        }
+        if isinstance(geoname_id, int) and geoname_id > 0:
+            payload["geoname_id"] = geoname_id
+        try:
+            data = _post_json(DISCOVER_URL, payload, cookie=cookie)
+        except urllib.error.HTTPError as e:
+            # A real network/rate-limit error, not genuine end-of-data — log it
+            # (matching discover()'s style) so callers can tell them apart.
+            print(f"[!] search_page API HTTP {e.code}: {e.reason}", file=sys.stderr)
+            cursor = None
+            break
+        except Exception as e:  # noqa: BLE001
+            print(f"[!] search_page API error: {e}", file=sys.stderr)
+            cursor = None
+            break
+        pages += 1
+        results = data.get("results") or []
+        if not results:
+            cursor = None
+            break
+        hit_max = False
+        for r in results:
+            rel = _parse_result(r)
+            if rel.min_price != rel.min_price:  # NaN -> no price info
+                continue
+            if free_only and not rel.is_free:
+                continue
+            if rel.url in seen:
+                continue
+            seen.add(rel.url)
+            rels.append(rel)
+            if len(rels) >= max_results:
+                hit_max = True
+                break
+        new_cursor = data.get("cursor")
+        if not new_cursor or new_cursor == cursor:
+            cursor = None
+            break
+        cursor = new_cursor
+        if hit_max:
+            break
+        if pages >= max_pages:
+            print(
+                f"[!] search_page scan cap hit ({max_pages} pages); "
+                f"returning {len(rels)} free/NYP with resume cursor",
+                file=sys.stderr,
+            )
+            break
+    return rels, cursor
+
+
+# --------------------------------------------------------------------------- #
+# Verification (optional)
+# --------------------------------------------------------------------------- #
+_TRALBUM_RE = re.compile(r'data-tralbum="(.*?)"', re.S)
+
+
+_BAND_CURRENCY_RE = re.compile(r'data-band-currency="([A-Za-z]{3})"')
+
+
+def release_free_status(url: str, cookie: str | None = None) -> dict:
+    """Read a release page's embedded album data and report its price status.
+
+    Returns ``{"free": bool|None, "price": float|None, "nyp": bool,
+    "currency": str}`` where ``free`` is True for $0 / name-your-price /
+    free-download releases, False for fixed-price ones, and None if it couldn't
+    be determined. ``currency`` is the release's currency code (e.g. "USD"),
+    "" if unknown. Used to filter free-vs-paid for text-search results
+    (bcsearch carries no price). One GET.
+    """
+    out = {"free": None, "price": None, "nyp": False, "currency": "", "n_tracks": None,
+           "requires_email": None, "free_download_page": None}
+    try:
+        page = _get_text(url, cookie=cookie)
+        m = _TRALBUM_RE.search(page)
+        if not m:
+            return out
+        j = json.loads(html.unescape(m.group(1)))
+        cur = j.get("current") or {}
+        minimum = cur.get("minimum_price")
+        has_free_page = j.get("freeDownloadPage") is not None
+        if isinstance(minimum, (int, float)):
+            out["price"] = float(minimum)
+            out["nyp"] = (minimum == 0)
+        out["free"] = (minimum == 0) or has_free_page
+        currency = cur.get("currency") or j.get("currency") or ""
+        if not currency:   # VALIDATED (Dec 2026): the tralbum JSON has none; the page does
+            mc = _BAND_CURRENCY_RE.search(page)
+            currency = mc.group(1) if mc else ""
+        out["currency"] = str(currency).upper() if currency else ""
+        out["n_tracks"] = len(j.get("trackinfo") or []) or None
+        out["requires_email"] = bool(cur.get("require_email"))
+        out["free_download_page"] = has_free_page
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] free_status failed for {url}: {e}", file=sys.stderr)
+    return out
+
+
+def verify(rel: Release, sleep: float = 0.5, cookie: str | None = None) -> Release:
+    """Confirm a release is genuinely free by reading its embedded album data."""
+    try:
+        page = _get_text(rel.url, cookie=cookie)
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] verify failed for {rel.url}: {e}", file=sys.stderr)
+        rel.verified_free = None
+        return rel
+
+    m = _TRALBUM_RE.search(page)
+    if not m:
+        rel.verified_free = None
+        return rel
+    try:
+        j = json.loads(html.unescape(m.group(1)))
+    except json.JSONDecodeError:
+        rel.verified_free = None
+        return rel
+
+    cur = j.get("current") or {}
+    minimum = cur.get("minimum_price")
+    has_free_page = j.get("freeDownloadPage") is not None
+    rel.verified_free = (minimum == 0) or has_free_page
+    rel.requires_email = bool(cur.get("require_email"))
+    time.sleep(sleep)
+    return rel
+
+
+# --------------------------------------------------------------------------- #
+# Output
+# --------------------------------------------------------------------------- #
+def _truncate(s: str, n: int) -> str:
+    s = s or ""
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def print_table(rels: list[Release], show_verify: bool) -> None:
+    if not rels:
+        print("No free / name-your-price releases found for those filters.")
+        return
+    rows = []
+    for r in rels:
+        flags = ""
+        if show_verify:
+            if r.verified_free is True:
+                flags = "✓free" + (" +email" if r.requires_email else "")
+            elif r.verified_free is False:
+                flags = "✗paid"
+            else:
+                flags = "?"
+        rows.append(
+            (
+                _truncate(r.artist, 24),
+                _truncate(r.title, 34),
+                _truncate(r.location, 20),
+                r.release_date or "",
+                flags,
+                r.url,
+            )
+        )
+    widths = [max(len(row[i]) for row in rows) for i in range(5)]
+    header = ("ARTIST", "TITLE", "LOCATION", "RELEASED", "VERIFY")
+    if show_verify:
+        line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(header)) + "  URL"
+    else:
+        line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(header[:4])) + "  URL"
+    print(line)
+    print("-" * min(len(line) + 30, 160))
+    for row in rows:
+        if show_verify:
+            cells = "  ".join(row[i].ljust(widths[i]) for i in range(5))
+        else:
+            cells = "  ".join(row[i].ljust(widths[i]) for i in range(4))
+        print(f"{cells}  {row[5]}")
+    print(f"\n{len(rels)} release(s). All are downloadable for $0 on the linked page.")
+
+
+def output(rels: list[Release], fmt: str, show_verify: bool) -> None:
+    if fmt == "json":
+        print(json.dumps([asdict(r) for r in rels], indent=2, ensure_ascii=False))
+    elif fmt == "csv":
+        w = csv.writer(sys.stdout)
+        cols = [
+            "artist", "title", "url", "location", "release_date",
+            "track_count", "min_price", "currency", "preview_stream",
+        ]
+        if show_verify:
+            cols += ["verified_free", "requires_email"]
+        w.writerow(cols)
+        for r in rels:
+            d = asdict(r)
+            w.writerow([d[c] for c in cols])
+    else:
+        print_table(rels, show_verify)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Find free & name-your-price releases on Bandcamp.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    p.add_argument(
+        "-t", "--tag", action="append", default=[], metavar="TAG",
+        help="Genre/mood tag to filter by (repeatable), e.g. -t ambient -t techno",
+    )
+    p.add_argument(
+        "-s", "--slice", default="top", choices=["top", "new", "rand"],
+        help="Discovery slice: top (best-selling), new (newest), rand (random). "
+             "('rec' was removed by Bandcamp in 2026.) Default: top",
+    )
+    p.add_argument(
+        "-c", "--category", type=int, default=0, metavar="ID",
+        help="Bandcamp genre category id (0 = all). Default: 0",
+    )
+    p.add_argument(
+        "-n", "--max", type=int, default=25, metavar="N",
+        help="Maximum number of free releases to return. Default: 25",
+    )
+    p.add_argument(
+        "-f", "--format", default="table", choices=["table", "json", "csv"],
+        help="Output format. Default: table",
+    )
+    p.add_argument(
+        "--verify", action="store_true",
+        help="Confirm each hit is genuinely free by fetching its album page (slower).",
+    )
+    p.add_argument(
+        "--no-email", action="store_true",
+        help="With --verify: drop releases that require an email to download.",
+    )
+    p.add_argument(
+        "--include-paid", action="store_true",
+        help="Don't filter — return everything the discovery query yields.",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    verbose = args.format == "table"
+
+    if verbose:
+        scope = ", ".join(args.tag) if args.tag else "all genres"
+        print(f"Searching Bandcamp ({args.slice} / {scope}) for free releases…",
+              file=sys.stderr)
+
+    rels = list(
+        discover(
+            tags=args.tag,
+            slice_=args.slice,
+            category_id=args.category,
+            max_results=args.max,
+            free_only=not args.include_paid,
+            verbose=verbose,
+        )
+    )
+
+    if args.verify and rels:
+        if verbose:
+            print(f"Verifying {len(rels)} releases…", file=sys.stderr)
+        rels = [verify(r) for r in rels]
+        # keep only confirmed-free (None = couldn't verify -> keep, with '?')
+        rels = [r for r in rels if r.verified_free is not False]
+        if args.no_email:
+            rels = [r for r in rels if not r.requires_email]
+
+    output(rels, args.format, show_verify=args.verify)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)

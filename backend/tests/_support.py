@@ -1,0 +1,43 @@
+"""Shared test setup: import paths + a hard network kill-switch.
+
+The app modules import each other as top-level names (``import api``,
+``import bandcamp_bot``), so both the project root and ``app/`` go on sys.path.
+Every test must stay offline: ``urllib.request.urlopen`` is replaced with a
+function that raises, so an un-mocked call fails loudly instead of hitting
+Bandcamp.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP = os.path.join(ROOT, "app")
+for _p in (APP, ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+class NetworkBlocked(RuntimeError):
+    pass
+
+
+def _blocked_urlopen(*args, **kwargs):  # pragma: no cover - only on a test bug
+    raise NetworkBlocked("tests must not touch the network: %r" % (args[:1],))
+
+
+urllib.request.urlopen = _blocked_urlopen
+
+import api  # noqa: E402
+import bandcamp_bot  # noqa: E402
+
+
+class _NoLimit:
+    def acquire(self):
+        pass
+
+
+# Never sleep in tests: neutralize the shared rate limiter and the backoff.
+bandcamp_bot._LIMITER = _NoLimit()
+api._backoff = lambda *a, **k: None

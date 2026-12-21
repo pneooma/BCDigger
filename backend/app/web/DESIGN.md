@@ -1,0 +1,89 @@
+# Bandcamp Digger UI design notes
+
+The UI is plain HTML, CSS and JS: `index.html`, `styles.css`, `app.js` and `icons/`.
+It uses no build step, no web fonts and no CDNs, so it works fully offline. Remote
+Bandcamp cover art is the only external content. When it is missing or fails to load,
+the app shows a generated cover instead (see below).
+
+## Tokens (`styles.css`, `:root`)
+
+The default theme is dark ("color"). `body.bw` is the black & white variant (the
+app default). It redefines the same tokens, so components never hard-code a theme.
+
+| Group | Tokens | Notes |
+|---|---|---|
+| Surfaces | `--c-bg`, `--c-side`, `--c-surface`, `--c-surface-2`, `--c-surface-3`, `--c-player` | Lightness goes up with elevation |
+| Lines | `--c-border`, `--c-border-strong` | Hairlines; use "strong" for hover and active outlines |
+| Text | `--c-text`, `--c-text-2` (secondary), `--c-text-3` (tertiary, ≥ 4.5:1 on surface) | |
+| Accent | `--c-accent`, `--c-accent-2`, `--c-on-accent`, `--c-accent-soft`, `--c-accent-line` | Soft = tinted fill, line = tinted outline |
+| Status | `--c-danger(-soft)`, `--c-warn(-soft)`, `--c-info(-soft)`, `--c-pink` | warn: pre-order and mass-upload; info: email gate; pink: liked |
+| Spacing | `--sp-0` 2 · `--sp-1` 4 · `--sp-1h` 6 · `--sp-2` 8 · `--sp-3` 12 · `--sp-4` 16 · `--sp-5` 20 · `--sp-6` 24 · `--sp-8` 32 | 4px grid |
+| Radii | `--r-xs` 4 · `--r-sm` 6 · `--r-md` 8 · `--r-lg` 12 · `--r-xl` 16 · `--r-pill` | |
+| Type | `--fs-2xs` 10.5 · `--fs-xs` 11 · `--fs-sm` 12 · `--fs-md` 13 · `--fs-base` 13.5 · `--fs-lg` 15 · `--fs-xl` 18 · `--fs-2xl` 30 | System font stack (`--font`), `--mono` for kbd |
+| Elevation | `--e-1` (controls), `--e-2` (menus, hovered cards), `--e-3` (dialogs) | |
+| Motion | `--t-fast` .12s, `--t-med` .2s, `--ease` | All motion is turned off under `prefers-reduced-motion` (the spinner slows instead; skeletons stop shimmering) |
+
+`app.js` inline styles still use the legacy names (`--bg`, `--panel`, `--line`,
+`--muted`, `--accent`…). These are aliases of the tokens and are re-declared under
+`body.bw`, because a `var()` alias resolves where it is declared.
+
+## Components
+
+- **Rows** (`.trow`): 44px art, title, artist/release line, and an optional meta line
+  (badges, `#tag` chips, reasons). Actions appear on hover or focus. The playing row
+  gets an accent bar. Heard rows are dimmed and carry a "heard" pill.
+- **Badges** (`.bdg`, `.pbadge`): the price column shows a pill for the free kind
+  (`Free` = free download / $0, `NYP` = name your price). The meta line shows the
+  release format (Single / EP / Album from the track count, Edit / Remix from the
+  title, Sample pack / DJ mix from the server's `kind`), pre-order, email gate, and the
+  mass-upload reasons (the full reason is in the tooltip).
+- **States**: `stateBox(box, html, retry, icon)` renders the empty and error states, each
+  with an icon disc. `loadingBox` renders skeleton rows in the main list and a spinner
+  elsewhere. Every failed fetch offers a Retry.
+- **Generated covers**: `phURL(seed)` builds an SVG data URL with a gradient and
+  initials. The hues and angle come from an FNV-1a hash of "release + artist". Any
+  `<img data-ph="…">` that fails to load swaps to its generated cover.
+- **Narrow windows** (≤ 1100px / ≤ 980px): button labels collapse to icons, the
+  sidebar and now-playing block get narrower, and row actions float over the row.
+
+## Icons
+
+The icons are [Lucide](https://lucide.dev) v0.468.0 (`lucide-static` from the npm
+registry), under the **ISC License**. Parts of Lucide derive from Feather (MIT). The
+full license text is in `icons/LICENSE`.
+
+- `icons/*.svg`: unmodified copies of only the icons the app uses.
+- `icons/icons.js`: generated from those files. It maps `window.LUCIDE` keys to inner
+  SVG markup. `app.js` renders an icon with `icon(name)`: 24×24 viewBox,
+  `stroke=currentColor`, stroke width 1.75. Transport glyphs (play, pause, prev, next)
+  are filled.
+
+To add an icon, copy the SVG from `lucide-static/icons/` into `icons/`, then add a
+`key: inner-markup` entry to `icons.js` (or regenerate the file from the SVGs).
+
+| key | Lucide name | key | Lucide name |
+|---|---|---|---|
+| alert | triangle-alert | music | music |
+| back | arrow-left | muted | volume-x |
+| ban | ban | next | skip-forward |
+| cart | shopping-cart | pause | pause |
+| check | check | pencil | pencil |
+| chevron | chevron-down | play | play |
+| chevronRight | chevron-right | plus | plus |
+| clock | clock | preorder | calendar-clock |
+| coins | hand-coins | prev | skip-back |
+| compass | compass | radio | radio |
+| contrast | contrast | refresh | refresh-cw |
+| copy | copy | repeat | repeat |
+| dice | dices | reset | rotate-ccw |
+| disc | disc-3 | rss | rss |
+| download | download | search | search |
+| external | external-link | shuffle | shuffle |
+| folder | folder | sliders | sliders-horizontal |
+| gift | gift | sparkle | sparkles |
+| heart | heart | star | star |
+| heartOff | heart-off | tag | tag |
+| info | info | users | users |
+| keyboard | keyboard | volume | volume-2 |
+| layers | layers | wave | audio-waveform |
+| mail | mail | x | x |

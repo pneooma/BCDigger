@@ -1,0 +1,311 @@
+"""Offline tests for app/freefinds.py (free / NYP dance discovery).
+
+Fixtures mirror the live discover_web shape validated in Dec 2026 (camelCase,
+price.amount in cents, isSetPrice / isFreeDownload / isAlbumPreorder,
+playerData.streamUrl). A fake `fetch` stands in for the network.
+"""
+from __future__ import annotations
+
+import time
+import unittest
+
+import _support  # noqa: F401
+import freefinds as ff
+
+NOW = time.mktime(time.strptime("2026-12-19", "%Y-%m-%d"))
+_ID = [1000]
+
+
+def raw(title="Night Moves EP", band="Artist", amount=0, set_price=False,
+        free_dl=False, tracks=4, duration=1500.0, date="2026-11-20",
+        stream=True, preorder=False, genre=10, url=None, **kw):
+    _ID[0] += 1
+    slug = band.lower().replace(" ", "")
+    r = {
+        "itemId": _ID[0], "itemType": "a", "resultType": "a", "title": title,
+        "itemUrl": url or f"https://{slug}.bandcamp.com/album/a{_ID[0]}?from=discover_page",
+        "primaryImage": {"imageId": 5, "isArt": True}, "bandId": 7,
+        "albumArtist": None, "bandName": band,
+        "bandUrl": f"https://{slug}.bandcamp.com?from=discover_page",
+        "isFreeDownload": free_dl, "isSetPrice": set_price,
+        "price": {"amount": amount, "currency": "EUR", "is_money": True},
+        "bandGenreId": genre, "bandLocation": "Berlin, Germany",
+        "isAlbumPreorder": preorder, "releaseDate": f"{date} 00:00:00 UTC",
+        "trackCount": tracks, "duration": duration,
+        "isWishlisted": None, "isOwned": None,
+        "playerData": {"title": "A1", "duration": 300.0,
+                       "streamUrl": "https://t4.bcbits.com/stream/x" if stream else None},
+    }
+    r.update(kw)
+    return r
+
+
+def item(**kw):
+    lane = kw.pop("lane", ("house", "free-download"))
+    return ff.parse(raw(**kw), lane)
+
+
+class FreeDetection(unittest.TestCase):
+    def test_nyp_free_download_and_paid(self):
+        self.assertEqual(ff.free_kind(raw(amount=0, set_price=False)), "nyp")
+        self.assertEqual(ff.free_kind(raw(amount=0, set_price=True)), "free")
+        self.assertEqual(ff.free_kind(raw(amount=500, free_dl=True)), "free_download")
+        self.assertIsNone(ff.free_kind(raw(amount=100)))
+        self.assertIsNone(ff.free_kind(raw(price={})))       # unknown price -> skip
+
+    def test_parse_extras(self):
+        it = item(preorder=True)
+        self.assertEqual(it["free_kind"], "nyp")
+        self.assertTrue(it["preorder"])
+        self.assertEqual(it["lanes"], ["house+free-download"])
+        self.assertEqual(it["genre_tags"], ["house"])
+        self.assertEqual(it["url"].split("?")[0], it["url"])
+        self.assertIsNone(ff.parse(raw(amount=300), ("house",)))
+
+    def test_release_kind(self):
+        self.assertEqual(item(title="100 FREE RAVE STABS SAMPLE PACK", tracks=100,
+                              duration=74)["kind"], "sample_pack")
+        self.assertEqual(item(title="Stuff", tracks=40, duration=900)["kind"], "sample_pack")
+        self.assertEqual(item(title="Live at X", tracks=1, duration=3600)["kind"], "dj_mix")
+        self.assertEqual(item()["kind"], "release")
+
+
+class Packs(unittest.TestCase):
+    def test_dance_all_round_robin_covers_every_pack_first(self):
+        lanes = ff.pack_lanes(ff.DANCE_ALL)
+        n_packs = len(ff.GENRE_PACKS)
+        first = lanes[:n_packs]
+        self.assertTrue(all(ln[-1] == "free-download" for ln in first))
+        self.assertEqual(len({ln[0] for ln in first}), n_packs)  # one per pack
+
+    def test_single_pack_and_deep_and_custom(self):
+        lanes = ff.pack_lanes("house")
+        self.assertEqual(lanes[0], ("house", "free-download"))
+        self.assertEqual(len(lanes), len(ff.FREE_COTAGS))
+        self.assertEqual(ff.pack_lanes("house", deep=True)[-1], ("house",))
+        self.assertEqual(ff.pack_lanes("x", extra_tags=["acid", "techno"])[0],
+                         ("acid", "techno", "free-download"))
+
+    def test_ambiguous_tags_are_paired(self):
+        for lane in ff.GENRE_PACKS["minimal"][1]:
+            self.assertTrue(lane != ("minimal",))
+        self.assertNotIn(("garage",), ff.GENRE_PACKS["uk-garage"][1])
+
+    def test_packs_metadata(self):
+        ids = [p["id"] for p in ff.packs()]
+        self.assertEqual(ids[0], ff.DANCE_ALL)
+        self.assertIn("jungle-dnb", ids)
+
+
+class MassUploadClassifier(unittest.TestCase):
+    def test_normal_label_is_curated(self):
+        items = [item(band="Banana Hill", title=f"Banana Hill Edits 00{i}",
+                      date=f"2026-0{i}-10") for i in range(1, 4)]
+        ff.classify(items)
+        self.assertTrue(all(i["bucket"] == "curated" for i in items))
+        self.assertTrue(all(i["bucket_reasons"] == [] for i in items))
+
+    def test_burst_of_releases_in_30_days(self):
+        items = [item(band="Spammy", title=f"Groove {i}", date=f"2026-11-{i + 1:02d}")
+                 for i in range(9)]
+        items.append(item(band="Good Label", title="Fine EP"))
+        v = ff.classify(items)
+        spam = [i for i in items if i["artist"] == "Spammy"]
+        self.assertTrue(all(i["bucket"] == "mass_upload" for i in spam))
+        self.assertIn("9 releases in 30d", spam[0]["bucket_reasons"])
+        self.assertEqual(items[-1]["bucket"], "curated")
+        self.assertEqual(len(v), 1)
+
+    def test_same_day_batch(self):
+        items = [item(band="Batch", title=f"Song {c}", date="2025-03-03") for c in "abcd"]
+        ff.classify(items)
+        self.assertEqual(items[0]["bucket"], "mass_upload")
+        self.assertTrue(any("same day" in r for r in items[0]["bucket_reasons"]))
+
+    def test_spam_keywords_single_release(self):
+        items = [item(band="Beats4U", title="Dark Techno Type Beat (Royalty Free)")]
+        ff.classify(items)
+        self.assertEqual(items[0]["bucket"], "mass_upload")
+        self.assertIn("spam keywords", items[0]["bucket_reasons"])
+
+    def test_two_weak_signals_needed(self):
+        one = [item(band="Shy", title="Untitled")]                       # generic only
+        ff.classify(one)
+        self.assertEqual(one[0]["bucket"], "curated")
+        two = [item(band="Dump", title="Track 1", tracks=120, duration=600)]
+        ff.classify(two)                                                 # generic + dump
+        self.assertEqual(two[0]["bucket"], "mass_upload")
+        self.assertIn("generic titles", two[0]["bucket_reasons"])
+        self.assertIn("huge track dump", two[0]["bucket_reasons"])
+
+    def test_netlabel_with_big_catalogue_is_curated(self):
+        items = []
+        for i in range(30):   # 30 free releases by many artists, ~5 per month
+            it = item(band="Netlabel", title=f"Release {i} EP",
+                      date=f"2026-{1 + i // 5:02d}-{1 + (i % 5) * 6:02d}")
+            it["artist"] = f"Artist {i}"
+            items.append(it)
+        ff.classify(items)
+        self.assertTrue(all(i["bucket"] == "curated" for i in items))
+
+    def test_single_artist_rapid_fire_is_mass(self):
+        items = [item(band="Solo", title=f"Groove {i}", date=f"2026-{1 + i // 4:02d}-{1 + i % 4 * 7:02d}")
+                 for i in range(16)]   # 16 in scan + 4 per month
+        ff.classify(items)
+        self.assertEqual(items[0]["bucket"], "mass_upload")
+        self.assertIn("16 releases in scan", items[0]["bucket_reasons"])
+
+    def test_window_helper(self):
+        d = 86400
+        self.assertEqual(ff._max_in_window([0, 10 * d, 20 * d, 100 * d], 30), 3)
+        self.assertEqual(ff._max_in_window([], 30), 0)
+
+
+class Ranking(unittest.TestCase):
+    def test_dj_useful_ep_beats_sample_pack_and_mix(self):
+        ep = item(title="Warehouse Edits EP", tracks=3, duration=1200)
+        pack = item(title="909 LOOPS SAMPLE PACK", tracks=196, duration=1237)
+        mix = item(title="Summer Mix", tracks=1, duration=3600)
+        out = ff.rank([pack, mix, ep], now=NOW)
+        self.assertIs(out[0], ep)
+        self.assertIs(out[-1], pack)
+
+    def test_preview_recency_owned_heard(self):
+        a = item(title="A", date="2026-12-01")
+        old = item(title="B", date="2012-01-01")
+        nostream = item(title="C", stream=False)
+        self.assertGreater(ff.score(a, NOW), ff.score(old, NOW))
+        self.assertGreater(ff.score(a, NOW), ff.score(nostream, NOW))
+        base = ff.score(a, NOW)
+        self.assertLess(ff.score(a, NOW, owned={a["item_id"]}), base - 2)
+        self.assertLess(ff.score(a, NOW, heard={a["url"]}), base - 1)
+
+    def test_preorder_and_multi_lane(self):
+        a, b = item(title="Same"), item(title="Same")
+        b["lanes"] = ["house+free-download", "house+name-your-price", "deep-house+free"]
+        self.assertGreater(ff.score(b, NOW), ff.score(a, NOW))
+        self.assertLess(ff.score(item(preorder=True), NOW), ff.score(item(), NOW))
+
+    def test_per_label_diversity(self):
+        big = [item(band="Big Label", title=f"EP {i}") for i in range(5)]
+        small = [item(band=f"Small {i}", title="Single", date="2020-01-01") for i in range(3)]
+        out = ff.rank(big + small, now=NOW, per_label=2)
+        top5 = [o["artist"] for o in out[:5]]
+        self.assertLessEqual(top5.count("Big Label"), 2)
+        self.assertEqual(len(out), 8)                      # nothing dropped
+
+
+class FakeBandcamp:
+    """fetch(payload) fake: per-lane pages; records calls."""
+
+    def __init__(self, pages, error_lanes=()):
+        self.pages, self.error_lanes, self.calls = pages, set(error_lanes), []
+
+    def __call__(self, payload, cookie=None):
+        lane = tuple(payload["tag_norm_names"])
+        self.calls.append((lane, payload["cursor"], payload["slice"]))
+        if lane in self.error_lanes:
+            return {"__api_special__": "exception",
+                    "error_type": "Discover_1::DiscoverWebException"}
+        pages = self.pages.get(lane, [])
+        i = 0 if payload["cursor"] == "*" else int(payload["cursor"][1:])
+        if i >= len(pages):
+            return {"results": [], "cursor": None}
+        return {"results": pages[i], "cursor": f"c{i + 1}" if i + 1 < len(pages) else None,
+                "resultCount": 999}
+
+
+def _page(prefix, n_free, n_paid=0):
+    return ([raw(title=f"{prefix} EP {i}", band=f"{prefix}{i}") for i in range(n_free)]
+            + [raw(title=f"{prefix} paid {i}", band=f"{prefix}p{i}", amount=700)
+               for i in range(n_paid)])
+
+
+class PoolAndFind(unittest.TestCase):
+    def setUp(self):
+        ff._POOLS.clear()
+
+    def test_pages_are_stable_and_never_repeat(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 12, 3), _page("b", 12)],
+                             ("house", "name-your-price"): [_page("c", 8)]})
+        r1 = ff.find(pack="house", max_results=10, budget=5, fetch=fake, now=NOW)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["count"], 10)
+        self.assertEqual(r1["cursor"], "10")
+        n_calls = len(fake.calls)
+        r1b = ff.find(pack="house", max_results=10, budget=5, fetch=fake, now=NOW)
+        self.assertEqual([i["url"] for i in r1b["results"]], [i["url"] for i in r1["results"]])
+        self.assertEqual(len(fake.calls), n_calls)          # served from the pool
+        r2 = ff.find(pack="house", max_results=10, offset=10, budget=5, fetch=fake, now=NOW)
+        self.assertFalse({i["url"] for i in r1["results"]} & {i["url"] for i in r2["results"]})
+        self.assertEqual(r1["stats"]["free_hits"] + 0, r1["stats"]["free_hits"])
+        self.assertIn("free_rate", r1["stats"])
+
+    def test_invalid_lane_is_dropped_and_budget_respected(self):
+        lanes = ff.pack_lanes("house")
+        fake = FakeBandcamp({}, error_lanes=lanes)
+        r = ff.find(pack="house", max_results=10, budget=4, fetch=fake, now=NOW)
+        self.assertEqual(r["count"], 0)
+        self.assertLessEqual(len(fake.calls), 4 + ff.MAX_WORKERS)
+
+    def test_mass_upload_bucket_separate_and_kept(self):
+        spam = [raw(title=f"Groove {i}", band="Spammer", date=f"2026-11-{i + 1:02d}")
+                for i in range(8)]
+        fake = FakeBandcamp({("house", "free-download"): [_page("g", 6) + spam]})
+        cur = ff.find(pack="house", max_results=20, budget=2, fetch=fake, now=NOW)
+        self.assertEqual(cur["mass_upload_count"], 8)
+        self.assertTrue(all(i["bucket"] == "curated" for i in cur["results"]))
+        self.assertEqual(cur["count"], 6)
+        mass = ff.find(pack="house", max_results=20, bucket="mass_upload", budget=2,
+                       fetch=fake, now=NOW)
+        self.assertEqual(mass["count"], 8)
+        self.assertTrue(all(i["bucket"] == "mass_upload" and i["bucket_reasons"]
+                            for i in mass["results"]))
+
+    def test_adaptive_prefers_high_yield_lanes(self):
+        pool = ff.Pool("k", [("a", "x"), ("b", "x")], "top")
+        pool.cursor = {("a", "x"): "c1", ("b", "x"): "c1"}
+        pool.yields = {("a", "x"): (5, 60), ("b", "x"): (50, 60)}
+        self.assertEqual(pool.next_lanes(1), [("b", "x")])
+        pool.lanes.append(("c", "x"))
+        pool.cursor[("c", "x")] = "*"
+        self.assertEqual(pool.next_lanes(1), [("c", "x")])   # unstarted first
+
+    def test_cross_lane_merge(self):
+        shared = raw(title="Shared EP", band="Shared", url="https://s.bandcamp.com/album/x")
+        fake = FakeBandcamp({("house", "free-download"): [[shared]],
+                             ("house", "name-your-price"): [[dict(shared)]]})
+        r = ff.find(pack="house", max_results=10, budget=7, fetch=fake, now=NOW)
+        self.assertEqual(r["count"], 1)
+        self.assertEqual(len(r["results"][0]["lanes"]), 2)
+
+    def test_verify_drops_paid_and_flags_email(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("v", 3)]})
+        urls = []
+
+        def vf(u):
+            urls.append(u)
+            return {"free": len(urls) != 1, "requires_email": True}
+        r = ff.find(pack="house", max_results=10, budget=7, verify=2, verify_fn=vf,
+                    fetch=fake, now=NOW)
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(r["count"], 2)
+        self.assertTrue(any(i.get("requires_email") for i in r["results"]))
+
+    def test_bad_slice_and_surprise(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("s", 3)]})
+        r = ff.find(pack="house", slice_="rec", max_results=10, budget=1, fetch=fake, now=NOW)
+        self.assertEqual(r["slice"], "top")
+        r = ff.find(pack="house", surprise=True, max_results=10, budget=1, fetch=fake, now=NOW)
+        self.assertEqual(r["slice"], "rand")
+        self.assertTrue(all(c[2] in ff.VALID_SLICES for c in fake.calls))
+
+    def test_smart_search_uses_cotags(self):
+        fake = FakeBandcamp({("acid", "free-download"): [_page("q", 4)]})
+        rows = ff.smart_search(["Acid"], max_results=10, budget=2, fetch=fake)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(fake.calls[0][0], ("acid", "free-download"))
+
+
+if __name__ == "__main__":
+    unittest.main()

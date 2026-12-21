@@ -900,6 +900,8 @@ function cartBar(){
 async function openCart(){
   view.type='cart';view.cfg=null;view.reopen=()=>openCart();view.refresh=()=>openCart();
   activeNav('navCart');$('filters').classList.remove('show');
+  // Title at once (the previous page's header must not linger while the carts load).
+  { const c=activeCart(), n=(c.items||[]).length; setHero('cart',CARTS.length>1?c.name:'Cart',n?`${n} item${n!==1?'s':''}`:'',null); }
   await loadCart();
   if(view.type!=='cart')return;
   let sig='';
@@ -1748,9 +1750,10 @@ function syncFiltBtn(){
   const h=filtersHidden();
   // how many filters are switched on (so a hidden filter never silently narrows the list)
   let n=0; document.querySelectorAll('#toolbar .tchip.on, #chips .tchip.on, .fol-ctl .tchip.on, .fol-folders .tchip.on').forEach(x=>{ if(!/^all\b/i.test((x.textContent||'').trim()))n++; });
-  b.innerHTML=icon('sliders')+(h?' Filters'+(n?`<i class="fltn">${n}</i>`:''):' Hide filters');
-  b.classList.toggle('on',!h); b.setAttribute('aria-pressed',String(!h));
-  b.title=(h?'Show':'Hide')+' filters (F)'; b.setAttribute('aria-label',b.title+(h&&n?` — ${n} on`:''));
+  const title=(h?'Show':'Hide')+' filters (F)';
+  setIfChanged(b,icon('sliders')+(h?' Filters'+(n?`<i class="fltn">${n}</i>`:''):' Hide filters'),
+    {'aria-pressed':!h,title,'aria-label':title+(h&&n?` — ${n} on`:'')});
+  if(b.classList.contains('on')!==!h)b.classList.toggle('on',!h);
 }
 // "Listened" switch next to Play all on every discovery list: hides (or shows, grayed)
 // tracks you already heard and took no action on — same setting as everywhere else.
@@ -1775,16 +1778,36 @@ function syncHeardBtn(){
   const hidden=document.querySelectorAll('#rows .trow.gone:not(.playing)').length+(view.type==='myfeed'?(MYFEED._hidden||0):0);
   const shown=document.querySelectorAll('#rows .trow.played:not(.gone)').length;
   const what=HIDE_HEARD&&HIDE_KEPT?'Listened & kept hidden':HIDE_HEARD?'Listened hidden':HIDE_KEPT?'Kept hidden':'Hide…';
-  b.innerHTML=icon(HIDE_HEARD||HIDE_KEPT?'eyeOff':'eye')+' '+what+(hidden?`<i class="fltn">${hidden}</i>`:'');
-  b.title='Choose what to hide from this list: listened (no action) and/or kept (liked, saved, downloaded…)';
-  b.classList.toggle('on',HIDE_HEARD||HIDE_KEPT); b.setAttribute('aria-pressed',String(HIDE_HEARD||HIDE_KEPT)); b.setAttribute('aria-label',b.title+(hidden?` — ${hidden} hidden`:''));
+  const on=HIDE_HEARD||HIDE_KEPT, title='Choose what to hide from this list: listened (no action) and/or kept (liked, saved, downloaded…)';
+  setIfChanged(b,icon(on?'eyeOff':'eye')+' '+what+(hidden?`<i class="fltn">${hidden}</i>`:''),
+    {title,'aria-pressed':on,'aria-label':title+(hidden?` — ${hidden} hidden`:'')});
+  if(b.classList.contains('on')!==on)b.classList.toggle('on',on);
+}
+// Set a button's markup / attributes only when they differ: rewriting them
+// unconditionally is a DOM mutation, which the header watcher reacts to.
+function setIfChanged(b,html,attrs){
+  if(b._html!==html){ b._html=html; b.innerHTML=html; }
+  for(const k in attrs){ const v=String(attrs[k]); if(b.getAttribute(k)!==v)b.setAttribute(k,v); }
 }
 let _filtRaf=0;
 function watchFilters(){
   const b=$('fltBtn'); if(b)b.onclick=toggleFilters;
   const kick=()=>{ if(_filtRaf)return; _filtRaf=requestAnimationFrame(()=>{ _filtRaf=0; syncFiltBtn(); syncHeardBtn(); syncHbar(); hsSyncAll(); }); };
   const hb=$('heardBtn'); if(hb)hb.onclick=e=>{ e.stopPropagation(); heardMenu(e.currentTarget); };
-  const mo=new MutationObserver(kick);
+  // The list (#rows) changes every frame during row animations, waveform paints and
+  // chunked rendering; syncing the header on each of those forced a full layout per
+  // frame (measured ~170 ms per reject on the phone). List-only changes just settle
+  // the counts once things are quiet; header / filter changes still sync at once.
+  let _slowT=0;
+  const slowKick=()=>{ clearTimeout(_slowT); _slowT=setTimeout(kick,400); };
+  const mo=new MutationObserver(ms=>{
+    let list=false;
+    for(const m of ms){ const t=m.target.nodeType===1?m.target:m.target.parentElement; if(!t)continue;
+      if(t.closest('#fltBtn, #heardBtn'))continue;            // our own button updates: never re-trigger
+      if(t.id==='rows'||t.closest('#rows')){ list=true; continue; }
+      kick(); return; }
+    if(list)slowKick();
+  });
   const c=document.querySelector('.content'); if(c)mo.observe(c,{childList:true,subtree:true});
   const f=$('filters'); if(f)mo.observe(f,{attributes:true,attributeFilter:['class']});
   document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('.tchip'))setTimeout(kick,0); },true);

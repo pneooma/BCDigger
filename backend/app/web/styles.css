@@ -1549,3 +1549,12 @@ html[data-navdir=back]::view-transition-new(main){animation-name:vtInBack}
   .filters .genpick.fl{--fl:18px}.filters .genpick.fr{--fr:32px}
   .filters .genpick .tchip{flex:none;height:34px}
 }
+
+/* Header text is never truncated: title and subtitle wrap to show everything
+   (the subtitle a touch smaller so it rarely needs a second line). */
+.hero h1,.hero p{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;display:block;-webkit-line-clamp:unset}
+.hero .herotxt{min-width:0}
+@media (max-width:760px){
+  .hero h1{white-space:normal}
+  .hero p{font-size:var(--fs-xs);line-height:1.35}
+}

@@ -8,3 +8,6 @@ __pycache__/
 .DS_Store
 .idea/
 *.iml
+
+# demo videos
+BandcampDigger-demo*.mp4

@@ -99,6 +99,8 @@ def _story_track(e: dict, tracks_by_id: dict) -> dict | None:
         "tags": list(dict.fromkeys(tags))[:8],
         "location": loc[0] if loc else "",
         "date": _ts(e.get("story_date")),
+        # release year; a new-release story without one is dated by the story itself
+        "year": api.release_year(e.get("release_date")) or api.release_year(e.get("story_date")),
         "preorder": bool(e.get("is_preorder")),
         "price_info": _price(e.get("price"), e.get("is_set_price"), e.get("currency")),
         # num_streamable_tracks counts only previewable tracks (an EP can show 1),
@@ -300,8 +302,10 @@ def _local_band_releases(f: dict, cutoff: float, cookie: str | None,
             "duration": first.get("duration"),
             "item_id": it.get("item_id"), "item_type": tt,
             "band_id": it.get("band_id") or bid,
-            "tags": [], "date": _ts(it.get("release_date")),
-            "n_tracks": len(tracks) or None,
+            "tags": d.get("tags") if isinstance(d.get("tags"), list) else [],
+            "date": _ts(it.get("release_date")),
+            "year": api.release_year(it.get("release_date")) or d.get("year"),
+            "n_tracks": d.get("n_tracks") or len(tracks) or None,
             "source": "local",
         })
     return out

@@ -250,6 +250,13 @@ body.bw .tchip{color:#cfcfd3}
 /* small status badges (free-kind, pre-order, email gate, release kind) */
 .bdg{display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:650;letter-spacing:.02em;line-height:16px;padding:0 6px;border-radius:var(--r-xs);border:1px solid var(--c-border-strong);color:var(--c-text-2);white-space:nowrap;flex:none;text-transform:uppercase}
 .bdg .ic{width:11px;height:11px;vertical-align:0}
+/* release year chip (meta line, after the kind badges, before the #tags) */
+.ryear{font-size:10px;font-weight:650;line-height:16px;padding:0 5px;border-radius:var(--r-xs);color:var(--c-text-2);background:var(--c-surface-2);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
+/* a stand-in #genre (Bandcamp top-level genre) until the release's own tags are known */
+.rtag.gen{opacity:.75}
+/* the reason / "why" line under the meta line (For You, Fan Feed…) */
+.trow .mwhy{display:flex;gap:6px;align-items:center;min-width:0;margin-top:2px;overflow:hidden}
+.trow .mwhy > *{min-width:0}
 .bdg.warn{color:var(--c-warn);border-color:transparent;background:var(--c-warn-soft)}
 .bdg.info{color:var(--c-info);border-color:transparent;background:var(--c-info-soft)}
 .bdg.mass{color:var(--c-warn);border-color:transparent;background:var(--c-warn-soft)}
@@ -619,24 +626,15 @@ body.bw img{filter:grayscale(1)}
 .skimbtn.on{background:var(--c-accent-soft);border-color:var(--c-accent-line);color:var(--c-accent)}
 .skimlen{background:var(--c-surface-2);color:var(--c-text);border:1px solid var(--c-border);border-radius:var(--r-pill);padding:5px 8px;font:inherit;font-size:var(--fs-xs);cursor:pointer}
 .fh-acts .seg button{padding:4px 10px;font-size:var(--fs-xs)}
-.fol-rels{display:flex;flex-direction:column;gap:var(--sp-2)}
-.frel{border:1px solid var(--c-border);border-radius:var(--r-lg);background:var(--c-surface);padding:var(--sp-2);content-visibility:auto;contain-intrinsic-size:auto 140px}
-.frel-h{display:flex;align-items:center;gap:var(--sp-3);min-width:0}
-.frel-art{width:56px;height:56px}
-.frel-art .art{width:56px;height:56px}
-.frel-t{min-width:0;flex:1}
-.frel-title{font-weight:700;font-size:var(--fs-md);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
-.frel-title:hover{color:var(--c-accent)}
+/* Following: one release row per release, the shared .trow template (Free Finds layout) */
+.fol-rels{display:flex;flex-direction:column;gap:0}
+.frel{content-visibility:auto;contain-intrinsic-size:auto 62px}
+.frel.dead > .trow{opacity:.6}
+.frel.fresh > .trow{box-shadow:inset 3px 0 0 var(--c-accent-line)}
+.trow .meta .fnew{margin-left:0;vertical-align:0;flex:none;line-height:14px}
+.trow .meta .rdate,.trow .meta .rby,.trow .meta .rwait{font-size:var(--fs-xs);color:var(--c-text-3);white-space:nowrap;flex:none}
+.trow .meta .rby{color:var(--c-text-2);overflow:hidden;text-overflow:ellipsis;max-width:40%;flex:0 1 auto}
 .fnew{display:inline-block;margin-left:8px;font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--c-on-accent);background:var(--c-accent);border-radius:var(--r-xs);padding:1px 5px;vertical-align:2px}
-.frel-sub{font-size:var(--fs-xs);color:var(--c-text-2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.frel-acts{display:flex;gap:2px;flex:none}
-.frel-acts .iconbtn.on{color:var(--c-pink,var(--c-accent))}
-.frel-tracks{margin-top:4px}
-.frel-wait{font-size:var(--fs-xs);color:var(--c-text-3);padding:6px 8px 2px 72px;min-height:8px}
-.trow.ftrow{padding:4px var(--sp-2) 9px}
-.trow.ftrow .artwrap{display:none}
-.trow.ftrow .ar .alb,.trow.ftrow .ntr{display:none}
-.trow.ftrow .ix{color:var(--c-text-2)}
 .rseek{position:absolute;left:calc(var(--sp-2) + 34px);right:var(--sp-2);bottom:3px;height:3px;border-radius:3px;background:var(--c-surface-2);cursor:pointer;transition:height var(--t-fast),bottom var(--t-fast)}
 .rseek::before{content:"";position:absolute;left:0;right:0;top:-6px;bottom:-4px}
 .trow:hover .rseek{height:6px;bottom:2px}
@@ -675,9 +673,6 @@ img{transition:opacity .53s ease}
 img.imgwait{opacity:0}
 .fol-item{transition:background var(--t-fast),transform var(--t-fast)}
 .fol-item:active{transform:scale(.985)}
-.frel{transition:border-color var(--t-fast),box-shadow var(--t-fast)}
-.frel:hover{border-color:var(--c-border-strong)}
-.frel:has(.trow.playing){border-color:var(--c-accent-line);box-shadow:0 0 0 1px var(--c-accent-line)}
 @media (prefers-reduced-motion: reduce){ img.imgwait{opacity:1} }
 
 /* ---- Following: who has new releases ---- */
@@ -690,8 +685,6 @@ img.imgwait{opacity:0}
 .fnewb.hot{color:var(--c-on-accent);background:var(--c-accent);border-color:var(--c-accent)}
 .fol-item:hover .fnewb,.fol-item.on .fnewb{display:none}
 .fnew.hot{box-shadow:0 0 0 3px var(--c-accent-soft)}
-.frel.fresh{border-color:var(--c-accent-line)}
-.frel.fresh .frel-title{color:var(--c-text)}
 .fol-item .fplay,.fol-item .funf{display:none}
 .fol-item:hover .fplay,.fol-item:hover .funf,.fol-item.on .fplay,.fol-item .fplay:focus-visible,.fol-item .funf:focus-visible{display:inline-flex;opacity:1}
 .fol-item.on:not(:hover) .funf{display:none}
@@ -899,7 +892,6 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
   .trow .ar{font-size:12px}
   .trow .meta{flex-wrap:wrap;max-height:19px;overflow:hidden;mask-image:none;-webkit-mask-image:none}
   .trow .meta>*{flex:none}
-  .trow.ftrow{padding:4px 2px 10px}
   .albdrop{margin:2px 0 8px 8px}
   .albdrop-tr{min-height:44px}
   .rseek{left:calc(var(--sp-2) + 8px);right:var(--sp-2);bottom:2px;height:5px}
@@ -927,12 +919,6 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
   .fh-txt h2{font-size:20px;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
   .fh-acts{gap:6px}
   .fh-acts .btn,.fh-acts .play-all{min-height:38px}
-  .frel-h{flex-wrap:wrap}
-  .frel-t{flex:1 1 0;min-width:120px}
-  .frel-acts{order:3;width:100%;justify-content:space-between;padding-left:2px}
-  .frel-acts .iconbtn{width:44px;height:40px;display:inline-flex;align-items:center;justify-content:center}
-  .frel-wait{padding-left:8px}
-  .frel-title{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 
   /* ---------- DJ sets ---------- */
   .djb{margin:0 0 12px;padding:12px}
@@ -1711,3 +1697,28 @@ body:has(> .menu.legend) .infobtn{color:var(--c-accent)}
 .totop .ic{transform:rotate(180deg);width:20px;height:20px}
 .totop.on{opacity:1;transform:none;pointer-events:auto}
 @media (prefers-reduced-motion:reduce){.totop{transition:none}}
+
+/* ---- phone playing row, v2 (overrides the grid above):
+   art spans title+artist; the next line puts the PRICE under the cover art, in line
+   with (and before) the SINGLE / REMIX badges and tags; the button grid gains
+   Add to playlist right under Skim:
+     Pause · Like / Not for me · Skim / More · Add to playlist / – · Tracklist ---- */
+@media (max-width:760px){
+  .trow.playing > .artwrap{grid-row:1/3}
+  .trow.playing > .side2{grid-column:1;grid-row:3;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:1px;max-width:52px;align-self:center}
+  .trow.playing > .side2 .price{font-size:11px;line-height:1.15;white-space:normal;text-align:left}
+  .trow.playing > .side2 .dur{font-size:10.5px}
+  .trow.playing .meta{grid-column:2;grid-row:3;align-self:center}
+  .trow.playing .acts>.addpl{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;margin:0;grid-column:4;grid-row:3;justify-self:start;align-self:start}
+  .trow.playing .acts>.morebtn{grid-column:3;grid-row:3}
+  .trow.playing > .albdrop-btn{grid-column:4;grid-row:4}
+}
+/* phone playing row: the reason / why line (.mwhy, a new row element) sits under the meta line.
+   Placement only — the coordinator owns the rest of the .trow.playing grid. */
+@media (max-width:760px){
+  .trow.playing .mwhy{grid-column:2/-1;grid-row:4}
+  .trow.playing .mwhy .reason,.trow.playing .mwhy .why{white-space:normal;overflow:visible;text-overflow:clip}
+}
+
+/* reason line in the playing row: under the badges, left of the tracklist chevron */
+@media (max-width:760px){ .trow.playing .mwhy{grid-column:2/4;grid-row:4;align-self:center} }

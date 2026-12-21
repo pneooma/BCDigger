@@ -2130,15 +2130,23 @@ class Handler(BaseHTTPRequestHandler):
             refresh = _qstr(q, "refresh", maxlen=4) in ("1", "true")
             cookie, fan_id, _ident = _session()
             owned = _owned_ids(cookie, fan_id) if cookie else set()
-            heard = set(store.played_releases()) if (
-                store and _qstr(q, "hide_heard", "1", 4) not in ("0", "false")) else set()
+            # Played releases: the UI hides them (hide_heard=1, its default), so they
+            # are hard-filtered here and pages come back full of visible rows.
+            hide_heard = _qstr(q, "hide_heard", "1", 4) not in ("0", "false")
+            heard = set()
+            if store:
+                try:
+                    heard = set(store.played_releases())
+                except Exception as e:  # noqa: BLE001
+                    _log(f"freefinds heard: {e}")
             # A visit id from the UI: a new visit gets a fresh served order that
-            # skips everything already seen on screen or played (no replays).
+            # skips everything already seen on screen (or played, when shown grayed);
+            # those come back only once nothing unseen is left anywhere back in time.
             session = _qstr(q, "sess", maxlen=40) or None
             seen = set()
             if session and store:
                 try:
-                    seen = store.ff_seen_urls() | heard
+                    seen = store.ff_seen_urls() | (set() if hide_heard else heard)
                 except Exception as e:  # noqa: BLE001
                     _log(f"freefinds seen: {e}")
             excl = STATE["exclusions"]
@@ -2157,7 +2165,8 @@ class Handler(BaseHTTPRequestHandler):
                 refresh=refresh or (surprise and offset == 0), surprise=surprise,
                 per_label=_qint(q, "per_label", 2, 0, 20),
                 owned=owned, heard=heard, excluded=excluded,
-                session=session, seen=seen,
+                session=session, seen=seen, hide=heard if hide_heard else (),
+                prefetch=True,
                 verify=_qint(q, "verify", 0, 0, 12),
                 verify_fn=lambda u: bot.release_free_status(
                     u, cookie=BROWSER.cookie_header or None),

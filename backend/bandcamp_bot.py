@@ -301,14 +301,8 @@ def album_tracks(url: str, cookie: str | None = None) -> dict:
     out["item_type"] = "t" if str(j.get("item_type") or cur.get("type") or "a").startswith("t") else "a"
     out["band_id"] = cur.get("band_id")
     out["art_id"] = j.get("art_id")
-    out["tags"] = []
-    ml = re.search(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', page, re.S)
-    if ml:
-        try:
-            kw = json.loads(ml.group(1)).get("keywords") or []
-            out["tags"] = [str(k).strip().lower().replace(" ", "-") for k in kw if k][:12]
-        except (ValueError, AttributeError):
-            pass
+    out["tags"] = page_tags(page)
+    out["year"] = _parse_year(str(cur.get("release_date") or j.get("album_release_date") or cur.get("publish_date") or ""))
     for t in (j.get("trackinfo") or []):
         f = t.get("file") or {}
         out["tracks"].append({
@@ -665,6 +659,29 @@ _TRALBUM_RE = re.compile(r'data-tralbum="(.*?)"', re.S)
 
 
 _BAND_CURRENCY_RE = re.compile(r'data-band-currency="([A-Za-z]{3})"')
+_LD_JSON_RE = re.compile(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
+
+
+def page_tags(page: str, limit: int = 12) -> list[str]:
+    """Genre tags of a release page, from its JSON-LD `keywords` (normalized like
+    discover slugs: "deep house" -> "deep-house"). [] when absent. Never raises."""
+    ml = _LD_JSON_RE.search(page or "")
+    if not ml:
+        return []
+    try:
+        kw = json.loads(ml.group(1)).get("keywords") or []
+    except (ValueError, AttributeError):
+        return []
+    if isinstance(kw, str):
+        kw = kw.split(",")
+    if not isinstance(kw, list):
+        return []
+    out: list[str] = []
+    for k in kw:
+        n = str(k).strip().lower().replace(" ", "-") if k else ""
+        if n and n not in out:
+            out.append(n)
+    return out[:limit]
 
 
 def release_free_status(url: str, cookie: str | None = None) -> dict:
@@ -683,7 +700,7 @@ def _release_free_status(url: str, cookie: str | None = None) -> dict:
     (bcsearch carries no price). One GET.
     """
     out = {"free": None, "price": None, "nyp": False, "currency": "", "n_tracks": None,
-           "requires_email": None, "free_download_page": None}
+           "requires_email": None, "free_download_page": None, "tags": [], "year": None}
     try:
         page = _get_text(url, cookie=cookie)
         m = _TRALBUM_RE.search(page)
@@ -705,6 +722,9 @@ def _release_free_status(url: str, cookie: str | None = None) -> dict:
         out["n_tracks"] = len(j.get("trackinfo") or []) or None
         out["requires_email"] = bool(cur.get("require_email"))
         out["free_download_page"] = has_free_page
+        out["tags"] = page_tags(page, 8)   # same page: the rows' #tag chips for free
+        out["year"] = _parse_year(str(cur.get("release_date") or j.get("album_release_date")
+                                      or cur.get("publish_date") or ""))
     except Exception as e:  # noqa: BLE001
         print(f"[!] free_status failed for {url}: {e}", file=sys.stderr)
     return out

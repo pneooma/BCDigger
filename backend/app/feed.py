@@ -1346,6 +1346,8 @@ def build_feed(
                     "free": _is_free_or_nyp(it),
                     "names": [],
                     "tags": _clean_tags(it.get("tags")),
+                    "year": api.release_year(it.get("release_date"))
+                    if hasattr(api, "release_year") else None,
                     "seed_votes": {},
                 }
                 cand[key] = entry
@@ -1773,6 +1775,8 @@ def build_feed(
                     "item_id": entry["item_id"],
                     "item_type": entry["item_type"],
                     "genre_id": entry["genre_id"],
+                    "tags": list(entry.get("tags") or [])[:8],   # the rows' #tag chips
+                    "year": entry.get("year"),
                     "stream": entry["stream"],
                     "score": entry["score"],
                     "cooccur": cooccur,
@@ -1881,6 +1885,8 @@ def build_feed(
                         "item_type": getattr(r, "item_type", None),
                         "genre_id": getattr(r, "genre_id", None),
                         "n_tracks": getattr(r, "track_count", None),
+                        "tags": [tag],   # found by this genre search
+                        "year": getattr(r, "year", None),
                         "stream": r.preview_stream, "score": 0.0, "cooccur": 0,
                         "reason": f"Free {tag.replace('-', ' ')} pick",
                         "why": f"Free {tag.replace('-', ' ')} pick in your genres",

@@ -13,6 +13,25 @@ Pipeline:
   classify  mass-upload / spam accounts go to their own bucket (never dropped)
   rank    recency, DJ-usefulness (track length/count), preview present,
           cross-lane agreement, owned/heard penalties, per-label diversity
+  back in time  once a pool's co-tag lanes run dry, plain-genre lanes on the
+          "new" slice page newest -> oldest through the genre's whole
+          catalogue, so a pack (practically) never ends; see Pool.dry()
+
+VALIDATED live (Dec 2026) for going back in time:
+  * a discover_web listing is the full AND-ed tag set for ALL time:
+    ["tech-house", "free-download"] reports resultCount 258 and pages to the
+    end (cursor None after 4 full pages + 18), "top" and "new" alike (same 258
+    urls). "new" is ordered by release date, newest first (page 0: Dec 2026 ->
+    Jul 2026, page 1: -> Jul 2025, page 2: -> Oct 2022, page 3: -> 2018,
+    page 4: -> 2012), so the cursor IS the "go back in time" control.
+  * the co-tag universe of a single genre is small (tech-house: free-download
+    258, free 44, name-your-price 7, free-music 10; freebie / giveaway / nyp /
+    pwyw / free-track / free-edit 0), so a pack runs dry after ~10 requests.
+  * the plain genre listing is huge (["tech-house"]: resultCount 93438) with a
+    ~3% free hit rate (2 of 60 per page): slow, but it does not end.
+  * `time_facet_id` is accepted but only NARROWS to recent weeks (0..7: about
+    one week each, 7 = ~2 months ago at most; >= 8 or -1 -> DiscoverWebException),
+    so it can't reach further back; paging the cursor deeper is the only way.
 
 Standard library only. All network access goes through ``fetch`` (defaults to
 ``bandcamp_bot._post_json``) so tests can inject fixtures.
@@ -77,7 +96,14 @@ MAX_BUDGET = 40
 PAGE_SIZE = 60
 LANE_MAX_ERRORS = 3      # consecutive failures before a lane is given up on
 MAX_POOLS = 12           # pools kept in memory (least recently used dropped first)
-POOL_MAX_ITEMS = 4000    # a pool stops growing here (~ many pages of "more")
+POOL_MAX_ITEMS = 4000    # items kept in memory; past this, served / hidden / seen
+                         # items are evicted so the pool keeps growing (back in time)
+KEEP_SERVED_TAIL = 240   # the most recently served items are never evicted (re-reads)
+BACK_SLICE = "new"       # back-in-time lanes: newest -> oldest by release date
+MIN_FILL = 12            # a page with fewer fresh picks than this may spend...
+RESCUE_BUDGET = MAX_WORKERS   # ...one extra wave of requests before coming back short
+EMPTY_BUDGET = 20        # requests one call may spend rather than return an EMPTY page
+PREFETCH_WAVES = 3       # background waves queued after a page that left the pool thin
 
 
 def packs() -> list:
@@ -387,14 +413,62 @@ class Pool:
         self.order: list = []                            # served order (urls)
         self.served_bucket: dict = {}                    # url -> bucket when served
         self.session = None                              # client visit the served order belongs to
+        # Back in time: once every lane above runs dry, the plain genre tags (no
+        # free co-tag) are added on the "new" slice and paged ever deeper/older.
+        self.back_lanes = list(dict.fromkeys(
+            g for g in (tuple(t for t in ln if t not in FREE_COTAGS) for ln in self.lanes) if g))
+        self.back_added = False
+        self.lane_slice: dict = {}                       # lane -> slice override
+        self.hidden: set = set()                         # never served (heard, hidden by the UI)
+        self.seen: set = set()                           # served last, only once dry
+        self.prefetching = False
+        self.fg_waiting = 0                              # foreground calls waiting: prefetch yields
         self.stats = {"requests": 0, "results": 0, "free_hits": 0, "errors": 0}
         self.ts = time.time()
         self.lock = threading.RLock()
 
+    def _go_back(self) -> None:
+        if self.back_added or any(self.cursor.get(ln) is not None for ln in self.lanes):
+            return
+        self.back_added = True
+        for ln in self.back_lanes:
+            if ln not in self.cursor:        # a Deep-scan pool already pages these
+                self.lanes.append(ln)
+                self.cursor[ln] = "*"
+                self.lane_slice[ln] = BACK_SLICE
+
+    def dry(self) -> bool:
+        """Nothing more anywhere back in time: every lane, back-in-time lanes
+        included, ran dry. Adds the back-in-time lanes when the others run out."""
+        self._go_back()
+        return all(c is None for c in self.cursor.values())
+
+    def evict(self) -> int:
+        """Make room in a full pool: drop hidden items first, then served ones
+        (except the most recent tail, so re-reads of the last pages still work),
+        then seen ones, until it is back under ~90% of POOL_MAX_ITEMS."""
+        target = int(POOL_MAX_ITEMS * 0.9)
+        if len(self.items) < POOL_MAX_ITEMS:
+            return 0
+        tail = set(self.order[-min(KEEP_SERVED_TAIL, max(POOL_MAX_ITEMS // 4, 1)):])
+        served = set(self.order)
+        n0 = len(self.items)
+        for pick in (lambda u: u in self.hidden,
+                     lambda u: u in served and u not in tail,
+                     lambda u: u in self.seen and u not in tail):
+            for u in [u for u in self.items if pick(u)]:
+                if len(self.items) <= target:
+                    break
+                del self.items[u]
+        return n0 - len(self.items)
+
     def exhausted(self) -> bool:
-        """Nothing more to fetch: every lane ran dry, or the pool is full."""
-        return len(self.items) >= POOL_MAX_ITEMS or \
-            all(c is None for c in self.cursor.values())
+        """Can't grow: dry everywhere back in time, or full of items that may
+        still be served (nothing evictable)."""
+        if self.dry():
+            return True
+        self.evict()
+        return len(self.items) >= POOL_MAX_ITEMS
 
     def next_lanes(self, k: int) -> list:
         """Unstarted lanes first (in pack order), then started ones by free yield."""
@@ -411,7 +485,8 @@ def _default_fetch(payload: dict, cookie=None) -> dict:
 
 
 def _fetch_lane(pool: Pool, lane: tuple, fetch, cookie):
-    payload = {"category_id": 0, "tag_norm_names": list(lane), "slice": pool.slice,
+    payload = {"category_id": 0, "tag_norm_names": list(lane),
+               "slice": pool.lane_slice.get(lane, pool.slice),
                "cursor": pool.cursor.get(lane) or "*", "size": PAGE_SIZE,
                "include_result_types": ["a"]}
     if pool.geoname:
@@ -521,7 +596,7 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
          geoname=None, deep=False, extra_tags=None, refresh=False, surprise=False,
          per_label: int = 2, owned=(), heard=(), excluded=None, verify: int = 0,
          verify_fn=None, fetch=None, cookie=None, now=None, session=None,
-         seen=()) -> dict:
+         seen=(), hide=(), prefetch=False) -> dict:
     """Serve one page of free finds. Pages are stable: `offset` indexes the
     pool's served order, so 'more' never repeats an item. Returns the payload
     for /api/freefinds (see server).
@@ -529,8 +604,16 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
     `session` identifies one visit of the Free Finds page: a NEW session starts a
     fresh served order (the fetched pool is kept), so reopening the page doesn't
     replay the releases you already scrolled past. `seen` (releases you've seen or
-    heard before) are left out of fresh picks; if too few unseen ones remain, the
-    seen ones come back last rather than leaving the page empty."""
+    heard before) are left out of fresh picks and only come back once the pool is
+    dry everywhere back in time. `hide` (e.g. heard releases the UI hides anyway)
+    are never served, so pages come back full of rows the user will actually see.
+
+    Never-ending: when the pack's lanes run dry the pool goes back in time (see
+    Pool.dry) and a full pool evicts served / hidden items instead of stopping.
+    A page may come back SHORT (even empty) while `more` is true: the next call
+    keeps digging, and `cursor` points right after what was actually served, so
+    nothing is skipped. With `prefetch`, a background thread (bandcamp_bot
+    background priority) digs a couple more waves after a page left the pool thin."""
     if slice_ not in VALID_SLICES:
         slice_ = "rand" if surprise else "top"
     if surprise:
@@ -541,10 +624,13 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         pack = normalize_pack(pack)       # several packs: one order-independent pool key
     pool = get_pool(pack, slice_, geoname, deep, extra_tags, refresh, surprise)
     t0, req0 = time.time(), pool.stats["requests"]
+    hide = set(hide or ())
+    seen = set(seen or ()) - hide
 
     def eligible():
         items = list(pool.items.values())
-        classify(items)
+        classify(items)               # over everything: hidden items still inform it
+        items = [it for it in items if it["url"] not in hide]
         if excluded:
             items = [it for it in items if not excluded(it)]
         return items
@@ -552,7 +638,11 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
     def in_bucket(it):
         return bucket == "all" or it.get("bucket", "curated") == bucket
 
-    with pool.lock:
+    pool.fg_waiting += 1              # a background prefetch stops after its wave
+    pool.lock.acquire()
+    pool.fg_waiting -= 1
+    try:
+        pool.hidden, pool.seen = hide, seen
         if session and session != pool.session:
             pool.session = session
             pool.order = []
@@ -567,14 +657,23 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         if (pack == DANCE_ALL or "," in pack) and pool.stats["requests"] == 0 and not extra_tags:
             spent = min(budget, 2 * MAX_WORKERS)
             scan(pool, spent, 10**6, fetch=fetch, cookie=cookie)
-        while need > 0 and spent < budget and not pool.exhausted():
+        while need > 0 and not pool.exhausted():
             avail = sum(1 for it in eligible() if in_bucket(it) and it["url"] not in served
                         and it["url"] not in seen)
-            if avail >= need:
+            if avail >= need or (pool.back_added and avail >= MIN_FILL):
+                break     # digging back in time is slow: serve what's here, prefetch the rest
+            # Nearly nothing fresh for this page: allow one rescue wave past the budget,
+            # and keep digging (bounded) rather than return an empty page.
+            cap = (budget if avail >= min(need, MIN_FILL) else
+                   budget + RESCUE_BUDGET if avail else max(budget + RESCUE_BUDGET, EMPTY_BUDGET))
+            if spent >= cap:
                 break
-            step = min(budget - spent, max(MAX_WORKERS, math.ceil((need - avail) / 20)))
+            step = min(cap - spent, max(MAX_WORKERS, math.ceil((need - avail) / 20)))
+            before = pool.stats["requests"]
             scan(pool, step, need - avail, fetch=fetch, cookie=cookie)
-            spent += step
+            if pool.stats["requests"] == before:
+                break                     # nothing left to ask for this call
+            spent = pool.stats["requests"] - req0     # requests actually made
         items = eligible()
         pool_by_bucket = {"curated": 0, "mass_upload": 0}
         for it in items:
@@ -588,9 +687,10 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         unseen = [it for it in fresh if it["url"] not in seen] if seen else fresh
         ranked = rank(unseen, now=now, owned=owned, heard=heard, per_label=per_label,
                       jitter=1.0 if surprise else 0.0, limit=want)
-        # Short on unseen releases once this request's scanning is done (lanes dry, or
-        # its budget spent): fill with ones seen before rather than serve an empty page.
-        if seen and len(ranked) < want and (pool.exhausted() or spent >= budget):
+        # Seen releases come back only once nothing unseen is left anywhere back in
+        # time; while lanes remain, a short page says `more` and the next call digs on.
+        dry = pool.dry()
+        if seen and len(ranked) < want and dry:
             # Out of unseen releases: fall back to ones seen before, least recent last.
             ranked += rank([it for it in fresh if it["url"] in seen], now=now, owned=owned,
                            heard=heard, per_label=per_label, limit=want - len(ranked))
@@ -601,7 +701,18 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
                 pool.order.append(it["url"])
                 pool.served_bucket[it["url"]] = it.get("bucket", "curated")
                 ordered.append(it["url"])
-        page = [pool.items[u] for u in ordered[offset:offset + max_results] if u in pool.items]
+        window = ordered[offset:offset + max_results]
+        page = [pool.items[u] for u in window if u in pool.items]
+        placed = set(window)
+        left = [it for it in fresh if it["url"] not in placed]
+        left_unseen = sum(1 for it in left if it["url"] not in seen)
+        exhausted = dry and not left
+        thin = not dry and left_unseen < 2 * max_results
+        back = pool.back_added
+    finally:
+        pool.lock.release()
+    if prefetch and thin:
+        _prefetch(pool, fetch, cookie)
 
     if verify and verify_fn:
         todo = [it for it in page[:verify] if it.get("verified_free") is None]
@@ -628,15 +739,44 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
     st = pool.stats
     return {
         "ok": True, "count": len(page), "results": page,
-        "cursor": str(offset + max_results), "pack": pack, "slice": slice_,
+        # right after what was actually served: a short page skips nothing
+        "cursor": str(offset + len(window)), "pack": pack, "slice": slice_,
         "bucket": bucket,
         "mass_upload_count": pool_by_bucket["mass_upload"],
         "curated_count": pool_by_bucket["curated"],
-        "pool_size": len(pool.items), "exhausted": pool.exhausted(),
+        "pool_size": len(pool.items), "exhausted": exhausted, "more": not exhausted,
+        "back_in_time": back,
+        "oldest": min((it.get("release_date") or "9999")[:10] for it in page) if page else None,
         "stats": {**st, "requests_this_call": st["requests"] - req0,
                   "free_rate": round(st["free_hits"] / st["results"], 3) if st["results"] else None,
                   "ms": int((time.time() - t0) * 1000)},
     }
+
+
+def _prefetch(pool: Pool, fetch=None, cookie=None) -> None:
+    """Dig a couple more waves in the background (bandcamp_bot.background():
+    the user's own requests go first) so the next page is ready. One prefetch
+    per pool at a time; it stops early when a foreground call is waiting."""
+    with pool.lock:
+        if pool.prefetching:
+            return
+        pool.prefetching = True
+
+    def run():
+        try:
+            with bot.background():
+                for _ in range(PREFETCH_WAVES):
+                    if pool.fg_waiting:
+                        break
+                    with pool.lock:
+                        if pool.exhausted():
+                            break
+                        scan(pool, MAX_WORKERS, PAGE_SIZE, fetch=fetch, cookie=cookie)
+        except Exception as e:  # noqa: BLE001 — best effort
+            print(f"[!] freefinds prefetch: {e}", file=sys.stderr)
+        finally:
+            pool.prefetching = False
+    threading.Thread(target=run, name="ff-prefetch", daemon=True).start()
 
 
 def smart_search(tags: list, slice_: str = "top", max_results: int = 40,

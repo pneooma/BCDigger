@@ -36,19 +36,25 @@ app default). It redefines the same tokens, so components never hard-code a them
   panel's height is tweened from measured sizes (FLIP) and collapses the same way. A track line plays
   the release from there (`playRelTracks`): the row becomes the queue position, so after the release
   the list continues with the next row. The playing row's drop-down is `.auto` and follows playback.
-  Album, artist and Following views list every track already and have no chevron.
+  Album and artist views list every track already and have no chevron. Following uses the same
+  release rows (one per release, `.frel` > `.trow.folrow`): its tracklist comes from the
+  `/api/tralbum` data it already loaded, and a line plays inside the Following queue (`folDropPlay`).
 - **Motion**: view changes use the View Transitions API on `.main` (fallback: `.content.viewin`), only
   the first ~15 visible items of a list stagger in, the playing row shows an equalizer (`.eq`, frozen
   while paused via `html.is-paused`) and flashes once (`.nowpulse`), likes pop (`.pop`), Play/Pause
   morphs, toasts spring in, the phone drawer decelerates in / accelerates out, the cover flies from the
   mini bar into the full player (FLIP), and views with `view.refresh` support pull-to-refresh (`.ptr`).
-- **Rows** (`.trow`): 44px art, title, artist/release line, and an optional meta line
-  (badges, `#tag` chips, reasons). Actions appear on hover or focus. The playing row
+- **Rows** (`.trow`): 44px art, title, artist/release line, and an optional meta line, the same
+  template in every list (Free Finds, Following, For You, Surprise, feeds, search, stations, Liked…):
+  kind badges (Single / EP / Album / Remix / Edit, `.bdg.kind`) · release year (`.ryear`) · up to four
+  `#tag` chips (`.rtag`; with no tags yet, the Bandcamp genre as `.rtag.gen`). Late data (price check,
+  drop-down tracklist) fills missing tags / year / kind in place (`fillRelInfo`, `redrawMeta`) without
+  requests of its own. A reason / "why" (For You, Fan Feed) gets its own line under it (`.mwhy`). Actions appear on hover or focus. The playing row
   gets an accent bar. Heard rows are dimmed and carry a "heard" pill.
 - **Badges** (`.bdg`, `.pbadge`): the price column shows a pill for the free kind
   (`Free` = free download / $0, `NYP` = name your price). The meta line shows the
-  release format (Single / EP / Album from the track count, Edit / Remix from the
-  title, Sample pack / DJ mix from the server's `kind`), pre-order, email gate, and the
+  release format on every row (Single / EP / Album from the track count, Edit / Remix from the
+  title, Sample pack / DJ mix from the server's `kind`), the year, pre-order, email gate, and the
   mass-upload reasons (the full reason is in the tooltip).
 - **Carts** (contract C7): several named carts (`CARTS`; `CART` = every distinct item). Every cart
   button (row `.crt`, drop-down header, playlist big row, player `npBuy`, playlist "Add all to cart")

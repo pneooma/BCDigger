@@ -288,7 +288,12 @@ class PoolAndFind(unittest.TestCase):
         fake = FakeBandcamp({}, error_lanes=lanes)
         r = ff.find(pack="house", max_results=10, budget=4, fetch=fake, now=NOW)
         self.assertEqual(r["count"], 0)
-        self.assertLessEqual(len(fake.calls), 4 + ff.MAX_WORKERS)
+        # An empty page may dig past the budget, but within EMPTY_BUDGET; every lane
+        # (and the back-in-time plain-genre lane) is dropped after one error.
+        self.assertLessEqual(len(fake.calls), len(lanes) + 1)
+        self.assertLessEqual(len(fake.calls), ff.EMPTY_BUDGET)
+        self.assertTrue(r["exhausted"])
+        self.assertFalse(r["more"])
 
     def test_mass_upload_bucket_separate_and_kept(self):
         spam = [raw(title=f"Groove {i}", band="Spammer", date=f"2026-11-{i + 1:02d}")
@@ -358,15 +363,24 @@ class PoolAndFind(unittest.TestCase):
         tags = {k.split("|")[4] for k in ff._POOLS}
         self.assertEqual(tags, {"a", "c", "d"})               # "b" was least recent
 
-    def test_full_pool_stops_growing(self):
+    def test_full_pool_evicts_served_and_keeps_growing(self):
+        """A full pool stops fetching while nothing in it can go, then evicts
+        served items (not stopping for good) so the next page digs further."""
         from unittest import mock
         fake = FakeBandcamp({("house", "free-download"): [_page("f", 10), _page("g", 10)]})
         with mock.patch.object(ff, "POOL_MAX_ITEMS", 10):
             r = ff.find(pack="house", max_results=30, budget=7, fetch=fake, now=NOW)
-        self.assertEqual(r["pool_size"], 10)
-        self.assertTrue(r["exhausted"])
-        self.assertLessEqual(len(fake.calls), ff.MAX_WORKERS)  # one wave, then stop
-        self.assertNotIn("c1", [c[1] for c in fake.calls])     # no 2nd page fetched
+            self.assertEqual(r["pool_size"], 10)
+            self.assertFalse(r["exhausted"])                    # full, not finished
+            self.assertTrue(r["more"])
+            self.assertLessEqual(len(fake.calls), ff.MAX_WORKERS)  # one wave, then stop
+            self.assertNotIn("c1", [c[1] for c in fake.calls])     # no 2nd page fetched
+            self.assertEqual(r["cursor"], "10")                 # right after what was served
+            r2 = ff.find(pack="house", max_results=30, offset=10, budget=7, fetch=fake, now=NOW)
+        self.assertIn("c1", [c[1] for c in fake.calls])
+        self.assertEqual(r2["count"], 10)
+        self.assertFalse({i["url"] for i in r["results"]} & {i["url"] for i in r2["results"]})
+        self.assertTrue(all(i["title"].startswith("g ") for i in r2["results"]))
 
     def test_bad_slice_and_surprise(self):
         fake = FakeBandcamp({("house", "free-download"): [_page("s", 3)]})
@@ -490,7 +504,9 @@ class VisitsDontReplay(unittest.TestCase):
                      session="v2", seen=seen)
         self.assertEqual({i["url"] for i in v2["results"]}, seen)            # never an empty page
 
-    def test_falls_back_when_budget_is_spent_before_lanes_run_dry(self):
+    def test_digs_on_instead_of_replaying_seen_when_budget_is_spent(self):
+        """Budget spent before the lanes ran dry: keep digging (bounded) for
+        unseen releases instead of replaying seen ones."""
         fake = FakeBandcamp({("house", "free-download"): [_page("a", 10), _page("b", 10), _page("d", 10)],
                              ("house", "name-your-price"): [_page("c", 10), _page("e", 10)]})
         v1 = ff.find(pack="house", max_results=10, budget=2, fetch=fake, now=NOW, session="v1")
@@ -498,6 +514,118 @@ class VisitsDontReplay(unittest.TestCase):
         v2 = ff.find(pack="house", max_results=10, budget=1, fetch=fake, now=NOW,
                      session="v2", seen=seen)
         self.assertGreater(v2["count"], 0)                                    # not an empty page
+        self.assertFalse(seen & {i["url"] for i in v2["results"]})           # ...and nothing seen
+
+
+def _dated(prefix, n, year, band=None):
+    """n free releases from `year` (newest first), like a "new"-slice page."""
+    return [raw(title=f"{prefix} EP {i}", band=band or f"{prefix}{i}",
+                date=f"{year}-{12 - (i % 12):02d}-01") for i in range(n)]
+
+
+class BackInTime(unittest.TestCase):
+    """Free Finds never runs empty: once the co-tag lanes run dry the pool pages
+    the plain genre tags on the "new" slice, newest -> oldest."""
+    def setUp(self):
+        ff._POOLS.clear()
+
+    def _fake(self, back_pages=4):
+        return FakeBandcamp({
+            ("tech-house", "free-download"): [_dated("co", 12, 2026)],
+            ("tech-house",): [_dated(f"y{y}", 12, y) for y in range(2025, 2025 - back_pages, -1)],
+        })
+
+    def test_pool_extends_back_in_time_after_exhaustion(self):
+        fake = self._fake()
+        r1 = ff.find(pack="tech-house", max_results=12, budget=10, fetch=fake, now=NOW)
+        self.assertEqual(r1["count"], 12)
+        self.assertFalse(r1["back_in_time"])
+        self.assertFalse(any(c[0] == ("tech-house",) for c in fake.calls))   # not needed yet
+        r2 = ff.find(pack="tech-house", max_results=12, offset=12, budget=10, fetch=fake, now=NOW)
+        self.assertEqual(r2["count"], 12)                                     # never empty
+        self.assertTrue(r2["back_in_time"])
+        self.assertFalse(r2["exhausted"])
+        back = [c for c in fake.calls if c[0] == ("tech-house",)]
+        self.assertTrue(back)
+        self.assertTrue(all(c[2] == "new" for c in back))                    # newest -> oldest
+        self.assertLess(r2["oldest"], "2026")
+        # keeps going deeper (older) page after page until the listing really ends
+        offset, years = 24, []
+        for _ in range(6):
+            r = ff.find(pack="tech-house", max_results=12, offset=offset, budget=10,
+                        fetch=fake, now=NOW)
+            offset = int(r["cursor"])
+            if r["count"]:
+                years.append(r["oldest"][:4])
+            if r["exhausted"]:
+                break
+        self.assertTrue(r["exhausted"])
+        self.assertEqual(offset, 12 + 12 * 4)                                # everything served once
+        self.assertIn("2022", years)
+
+    def test_never_an_empty_page_while_older_pages_exist(self):
+        """Everything near the top is heard: dig past the budget rather than
+        come back empty, while older pages exist."""
+        recent = [_dated(f"r{i}", 12, 2025) for i in range(5)]   # 5 pages, all heard
+        old = [_dated("old", 12, 2019)]
+        fake = FakeBandcamp({("tech-house", "free-download"): [_dated("co", 12, 2026)],
+                             ("tech-house",): recent + old})
+        heard = {ff.parse(x, ("tech-house",))["url"] for p in recent for x in p}
+        heard |= {ff.parse(x, ("x",))["url"] for x in fake.pages[("tech-house", "free-download")][0]}
+        r = ff.find(pack="tech-house", max_results=12, budget=2, fetch=fake, now=NOW,
+                    hide=heard, heard=heard, session="s")
+        self.assertGreater(r["count"], 0)
+        self.assertTrue(r["back_in_time"])
+        self.assertFalse(heard & {i["url"] for i in r["results"]})
+        self.assertTrue(all(i["release_date"].startswith("2019") for i in r["results"]))
+
+    def test_heard_is_hard_filtered_and_seen_only_returns_when_dry(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 10)]})
+        v1 = ff.find(pack="house", max_results=10, budget=10, fetch=fake, now=NOW, session="v1")
+        urls = [i["url"] for i in v1["results"]]
+        heard, seen = set(urls[:5]), set(urls[5:])
+        v2 = ff.find(pack="house", max_results=10, budget=10, fetch=fake, now=NOW,
+                     session="v2", seen=seen | heard, hide=heard, heard=heard)
+        got = {i["url"] for i in v2["results"]}
+        self.assertFalse(got & heard)                  # heard: never, even when dry
+        self.assertEqual(got, seen)                    # dry everywhere: seen ones come back
+        self.assertTrue(v2["exhausted"])
+        self.assertFalse(v2["more"])
+
+    def test_short_page_cursor_skips_nothing(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 5), _page("b", 30)]})
+        r1 = ff.find(pack="house", max_results=20, budget=1, fetch=fake, now=NOW)
+        self.assertLess(r1["count"], 20)
+        self.assertEqual(r1["cursor"], str(r1["count"]))
+        self.assertTrue(r1["more"])
+        r2 = ff.find(pack="house", max_results=20, offset=int(r1["cursor"]), budget=10,
+                     fetch=fake, now=NOW)
+        self.assertEqual(r2["count"], 20)
+        self.assertFalse({i["url"] for i in r1["results"]} & {i["url"] for i in r2["results"]})
+
+    def test_background_prefetch_digs_ahead(self):
+        import threading
+        fake = self._fake()
+        done = threading.Event()
+        real = ff.scan
+
+        def scan(*a, **kw):
+            try:
+                return real(*a, **kw)
+            finally:
+                if threading.current_thread().name == "ff-prefetch":
+                    done.set()
+        from unittest import mock
+        with mock.patch.object(ff, "scan", scan):
+            r = ff.find(pack="tech-house", max_results=12, budget=1, fetch=fake, now=NOW,
+                        prefetch=True)
+            self.assertTrue(done.wait(5))
+        pool = ff._POOLS[next(iter(ff._POOLS))]
+        for _ in range(50):
+            if not pool.prefetching:
+                break
+            time.sleep(0.02)
+        self.assertGreater(len(pool.items), r["count"])
 
 
 class FfSeenStore(unittest.TestCase):

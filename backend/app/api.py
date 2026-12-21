@@ -434,6 +434,57 @@ def _norm_tags(tags) -> list[str]:
     return out
 
 
+def release_year(value) -> int | None:
+    """4-digit release year from any date Bandcamp hands out: epoch seconds
+    (mobile tralbum_details), "08 Feb 2019 00:00:00 GMT" (band / collection
+    items) or "2019-02-08". None when unknown or implausible. Never raises."""
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    y = None
+    if isinstance(value, (int, float)):
+        try:
+            y = time.gmtime(float(value)).tm_year
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        sv = str(value).strip()
+        if sv.isdigit() and len(sv) > 4:
+            return release_year(int(sv))
+        try:
+            y = email.utils.parsedate_to_datetime(sv).year
+        except (TypeError, ValueError, OverflowError, IndexError):
+            m = __import__("re").search(r"\b(19|20)\d{2}\b", sv)
+            y = int(m.group(0)) if m else None
+    return y if isinstance(y, int) and 1900 <= y <= 2100 else None
+
+
+def tralbum_tags(raw, limit: int = 8) -> list[str]:
+    """Genre tags of a release from the mobile tralbum_details `tags` list.
+
+    Items are dicts ({"name", "norm_name", "isloc"}) or plain strings. Location
+    tags (isloc) are dropped; names are normalized like discover slugs
+    ("deep house" -> "deep-house"), de-duplicated, order kept. Never raises.
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for t in raw:
+        if isinstance(t, dict):
+            if t.get("isloc"):
+                continue
+            name = t.get("norm_name") or t.get("name")
+        else:
+            name = t
+        if not isinstance(name, str):
+            continue
+        for n in _norm_tags(name):
+            if n not in out:
+                out.append(n)
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
 # --------------------------------------------------------------------------- #
 # Public endpoints
 # --------------------------------------------------------------------------- #
@@ -547,6 +598,7 @@ def band_discography(band_id: int, cookie: str | None = None) -> dict:
             "title": it.get("title"),
             "art_id": it.get("art_id"),
             "release_date": it.get("release_date"),
+            "year": release_year(it.get("release_date")),
             "band_id": it.get("band_id"),
             "band_name": it.get("band_name"),
         } for it in items]
@@ -583,7 +635,9 @@ def tralbum_tracks(band_id: int, tralbum_id: int, tralbum_type: str = "a",
           "art_id": <art_id>,
           "artist": <tralbum_artist or band.name>,
           "tracks": [ {"title":..., "stream": <mp3-128 or None>,
-                       "duration":..., "track_num":...}, ... ]  # ordered by track_num
+                       "duration":..., "track_num":...}, ... ], # ordered by track_num
+          "tags": [<genre tag slug>, ...],   # see tralbum_tags()
+          "n_tracks": <every track, streamable or not>
         }
 
     Tracks with no stream are skipped, but the surviving tracks keep their
@@ -639,6 +693,12 @@ def tralbum_tracks(band_id: int, tralbum_id: int, tralbum_type: str = "a",
             "art_id": data.get("art_id"),
             "artist": artist,
             "tracks": tracks,
+            # genre tags (location tags dropped) and the full track count, streamable
+            # or not — the UI's #tag chips and Single / EP / Album badge
+            "tags": tralbum_tags(data.get("tags")),
+            "n_tracks": len(ordered) or None,
+            "release_date": data.get("release_date"),
+            "year": release_year(data.get("release_date")),
         }
     except (AttributeError, KeyError, TypeError, ValueError) as e:
         log.warning("api: tralbum_tracks(%s, %s) parse failed: %r",
@@ -860,6 +920,7 @@ def collection_item_to_track(it: dict, tracklists: dict | None = None) -> dict |
         "n_tracks": 1 if item_type == "t" else None,   # albums: filled from the release page
         "label": it.get("label"),
         "why": it.get("why"),      # the fan's own note on this purchase, if any
+        "year": release_year(it.get("release_date")),
     }
 
 
@@ -984,6 +1045,9 @@ def _normalize_search(data: dict) -> list[dict]:
             "item_type": item_type,
             "stream": stream,
             "album": album,
+            # genre tags when the autocomplete row carries them (albums / tracks)
+            "tags": (_norm_tags(r.get("tag_names"))[:6]
+                     if kind in ("a", "t") and isinstance(r.get("tag_names"), list) else []),
         })
     return out
 

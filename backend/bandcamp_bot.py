@@ -316,6 +316,8 @@ def album_tracks(url: str, cookie: str | None = None) -> dict:
             "title": t.get("title"),
             "duration": t.get("duration"),
             "stream": f.get("mp3-128"),
+            # the track's own id (wishlist / like a single track of a release)
+            "track_id": t.get("track_id") or t.get("id"),
             # the track's own page (buy a single track there)
             "url": (re.match(r"https?://[^/]+", url).group(0) + t["title_link"])
                    if t.get("title_link") and re.match(r"https?://[^/]+", url) else None,

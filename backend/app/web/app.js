@@ -445,24 +445,53 @@ function applyWaveMode(){
   const dur=(cur&&cur.duration)||(isFinite(audio.duration)?audio.duration:0);
   const useWave=WAVE.on&&dur<=WAVE_MAX_S&&!!(cur&&cur.stream)&&(!PHONE.matches||NPUI.full);   // phones: only decode peaks while the full player is open
   setWaveBar(useWave);
-  if(useWave)renderWave(cur.stream);
+  if(useWave)renderWave(cur.stream,cur);
+}
+/* Bandcamp preview URLs are SIGNED and EXPIRE (…/mp3-128/<track id>?p=0&ts=…&token=…).
+   A list loaded hours ago holds dead URLs: after a long idle every waveform fetch
+   failed (the proxy got 403/410) and the failure stuck. So: peaks are cached by the
+   stream's stable identity (its track id, not the token), a stale URL is re-resolved
+   from the release page and retried, and a failure only backs off for a while
+   (15 s, doubling to 5 min; cleared when the app comes back to the foreground). */
+function streamTid(u){ const s=String(u||''); const m=s.match(/\/mp3-(?:128|v0)\/(\d+)/)||s.match(/[?&]track_id=(\d+)/); return m?m[1]:''; }
+const streamKey=u=>{ const id=streamTid(u); return id?'tid:'+id:String(u||'').split('?')[0]; };
+const cachedPeaks=u=>u?WAVE.cache[streamKey(u)]||null:null;
+WAVE.fail={};   // streamKey -> {n, at}
+const waveBackoff=u=>{ const f=WAVE.fail[streamKey(u)]; return !!f&&Date.now()-f.at<Math.min(300000,15000*2**(f.n-1)); };
+// Fresh preview URL for a track whose signed stream URL went stale: re-read its release
+// (bypassing the session's tracklist cache) and pick the same track. Updates t.stream.
+const _restream={};   // releaseUrl -> in-flight /api/tracks
+function refreshStream(t){
+  const u=t&&t.releaseUrl; if(!u)return Promise.resolve(null);
+  if(!_restream[u]){ delete ALBUM_TRACKS[u]; delete ALBUM_DONE[u];
+    _restream[u]=albumTracks(u).finally(()=>{ delete _restream[u]; }); }
+  return _restream[u].then(d=>{
+    const tr=(d&&d.tracks||[]).filter(x=>x.stream); if(!tr.length)return null;
+    const id=trackIdOf(t);
+    const m=(id&&tr.find(x=>String(x.track_id||streamTid(x.stream))===id))||tr.find(x=>normT(x.title)===normT(t.title))||tr[0];
+    t.stream=m.stream; if(!t.track_id&&(m.track_id||streamTid(m.stream)))t.track_id=String(m.track_id||streamTid(m.stream));
+    t._restreamAt=Date.now(); return m.stream;
+  }).catch(()=>null);
 }
 // One peaks computation per stream, shared by every caller (applyWaveMode runs
 // on track change AND on loadedmetadata — they used to race and cancel).
+// `t` (optional): the track the URL belongs to, so a stale URL can be refreshed.
 WAVE.inflight={};
-function wavePeaks(streamUrl){
-  if(WAVE.cache[streamUrl])return Promise.resolve(WAVE.cache[streamUrl]);
-  if(WAVE.inflight[streamUrl])return WAVE.inflight[streamUrl];
-  const once=async()=>{
+function wavePeaks(streamUrl,t){
+  const k=streamKey(streamUrl);
+  if(WAVE.cache[k])return Promise.resolve(WAVE.cache[k]);
+  if(WAVE.inflight[k])return WAVE.inflight[k];
+  const once=async(url)=>{
     const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),30000);
     try{
-      const res=await fetch('/api/stream_proxy?url='+encodeURIComponent(streamUrl),{signal:ctrl.signal});
-      if(!res.ok)throw new Error('HTTP '+res.status);
+      const res=await fetch('/api/stream_proxy?url='+encodeURIComponent(url),{signal:ctrl.signal});
+      if(!res.ok){ const e=new Error('HTTP '+res.status); e.expired=res.status===410; throw e; }
       const buf=await res.arrayBuffer();
       // decode straight to 8 kHz mono: ~10x less work/memory than the device rate
       let ab;
       try{ const oc=new (window.OfflineAudioContext||window.webkitOfflineAudioContext)(1,1,8000); ab=await oc.decodeAudioData(buf.slice(0)); }
-      catch{ WAVE.ctx||=new (window.AudioContext||window.webkitAudioContext)(); ab=await WAVE.ctx.decodeAudioData(buf); }
+      catch{ if(!WAVE.ctx||WAVE.ctx.state==='closed')WAVE.ctx=new (window.AudioContext||window.webkitAudioContext)();   // a closed context can't decode: make a new one
+             ab=await WAVE.ctx.decodeAudioData(buf); }
       const data=ab.getChannelData(0), N=600, step=Math.max(1,Math.floor(data.length/N)), peaks=new Float32Array(N);
       let mx=0;
       for(let i=0;i<N;i++){ let m=0; const s=i*step, e=Math.min(data.length,s+step); for(let j=s;j<e;j++){ const a=Math.abs(data[j]); if(a>m)m=a; } peaks[i]=m; if(m>mx)mx=m; }
@@ -470,19 +499,28 @@ function wavePeaks(streamUrl){
       return peaks;
     }finally{ clearTimeout(timer); }
   };
-  const p=once().catch(()=>new Promise(r=>setTimeout(r,1500)).then(once))   // one retry
-    .then(peaks=>{ WAVE.cache[streamUrl]=peaks; const ks=Object.keys(WAVE.cache); if(ks.length>200)delete WAVE.cache[ks[0]]; return peaks; })
-    .finally(()=>{ delete WAVE.inflight[streamUrl]; });
-  WAVE.inflight[streamUrl]=p;
+  const p=(async()=>{
+    try{ return await once(streamUrl); }
+    catch(e){
+      // stale signed URL: get a fresh one from the release page and retry with it
+      if(e.expired&&t&&t.releaseUrl){ const fresh=t.stream&&t.stream!==streamUrl?t.stream:await refreshStream(t); if(fresh&&fresh!==streamUrl)return await once(fresh); }
+      await new Promise(r=>setTimeout(r,1500)); return await once(t&&t.stream&&streamKey(t.stream)===k?t.stream:streamUrl);   // one plain retry
+    }
+  })()
+    .then(peaks=>{ WAVE.cache[k]=peaks; delete WAVE.fail[k]; const ks=Object.keys(WAVE.cache); if(ks.length>200)delete WAVE.cache[ks[0]]; return peaks; },
+          err=>{ const f=WAVE.fail[k]; WAVE.fail[k]={n:(f?f.n:0)+1,at:Date.now()}; throw err; })   // back off, never give up for good
+    .finally(()=>{ delete WAVE.inflight[k]; });
+  WAVE.inflight[k]=p;
   return p;
 }
-async function renderWave(streamUrl){
+async function renderWave(streamUrl,t){
   if(!WAVE.on||!streamUrl)return;
   const myTok=++WAVE.token;
-  if(WAVE.cache[streamUrl]){ WAVE.peaks=WAVE.cache[streamUrl]; waveFade(); drawWave(); return; }
+  const hit=cachedPeaks(streamUrl);
+  if(hit){ WAVE.peaks=hit; waveFade(); drawWave(); return; }
   WAVE.peaks=null; drawWave();   // clear stale waveform immediately
   try{
-    const peaks=await wavePeaks(streamUrl);
+    const peaks=await wavePeaks(streamUrl,t);
     if(myTok!==WAVE.token)return;
     WAVE.peaks=peaks; waveFade(); drawWave();
   }catch(err){
@@ -672,11 +710,11 @@ function highlightPlaying(){
   // The playing row grows (waveform, actions) and the previous one shrinks back: measure
   // both before the change and tween their heights after it, instead of snapping.
   let hs=null;
-  if(MOTION.ok&&t0){ const nr=Q.list.find(r=>r&&r._row&&(r===t0||(t0.stream&&r.stream===t0.stream)));
+  if(MOTION.ok&&t0){ const nr=Q.list.find(r=>r&&r._row&&(r===t0||(t0.stream&&r.stream&&streamKey(r.stream)===streamKey(t0.stream))));
     const now=nr&&nr._row; if(now!==_hlRow||!was.includes(now))hs=heightsOf(now?was.concat(now):was); }
   was.forEach(e=>{ e.classList.remove('playing'); e.querySelectorAll('.artwrap > .eq').forEach(x=>x.remove()); });
   const t=t0; if(!t){ syncAlbumDrop(); reportNowPlaying(); tweenHeights(hs); return; }
-  for(let i=0;i<Q.list.length;i++){ const r=Q.list[i]; if(r&&r._row&&(r===t||(t.stream&&r.stream===t.stream))){ const row=r._row; row.classList.add('playing');
+  for(let i=0;i<Q.list.length;i++){ const r=Q.list[i]; if(r&&r._row&&(r===t||(t.stream&&r.stream&&streamKey(r.stream)===streamKey(t.stream)))){ const row=r._row; row.classList.add('playing');
     const aw=row.querySelector('.artwrap'); if(aw&&!aw.querySelector(':scope > .eq'))aw.insertAdjacentHTML('beforeend',EQ_HTML);
     if(_hlRow!==row){ _hlRow=row; row.scrollIntoView({block:'nearest',behavior:MOTION.ok?'smooth':'auto'}); replay(row,'nowpulse'); }   // scroll + pulse only when the playing row changes
     break; } }
@@ -1065,7 +1103,9 @@ let _dropTok=0;                     // bails stale async track-count lookups
 const ALBUM_TRACKS={};              // releaseUrl -> Promise<api/tracks result>
 let _relThru=true;    // false while handing back from a played-through release
 const ALBUM_DONE={};   // resolved track lists (sync lookups from next())
-const albumTracks=url=>(ALBUM_TRACKS[url]||=jget('/api/tracks?url='+encodeURIComponent(url)).then(d=>{ if(!d||!d.ok){ delete ALBUM_TRACKS[url]; return null; } ALBUM_DONE[url]=d; capObj(ALBUM_DONE,150); capObj(ALBUM_TRACKS,150); return d; }).catch(()=>{ delete ALBUM_TRACKS[url]; return null; }));
+const ALBUM_TTL=30*60e3;   // tracklists carry signed stream URLs that expire: re-read after a while
+const albumTracks=url=>{ const c=ALBUM_DONE[url]; if(c&&Date.now()-(c._at||0)>ALBUM_TTL){ delete ALBUM_DONE[url]; delete ALBUM_TRACKS[url]; } return _albumTracks(url); };
+const _albumTracks=url=>(ALBUM_TRACKS[url]||=jget('/api/tracks?url='+encodeURIComponent(url)).then(d=>{ if(!d||!d.ok){ delete ALBUM_TRACKS[url]; return null; } d._at=Date.now(); ALBUM_DONE[url]=d; capObj(ALBUM_DONE,150); capObj(ALBUM_TRACKS,150); return d; }).catch(()=>{ delete ALBUM_TRACKS[url]; return null; }));
 const relTrackCount=t=>(t&&(t.n_tracks||(PRICES[t.releaseUrl]&&PRICES[t.releaseUrl].n_tracks)))||0;
 const NODROP_VIEWS=new Set(['album','artist','following']);   // these already list every track of each release
 const canDrop=t=>!!(t&&t.releaseUrl)&&!NODROP_VIEWS.has(view.type);
@@ -1138,8 +1178,10 @@ async function renderRelDrop(panel,row,t){
   frag.appendChild(head);
   all.forEach((tr,i)=>{ const ok=!!tr.stream, on=ok&&sameTrk(tr,cur);
     const li=el('div','albdrop-tr'+(on?' on':'')+(ok?'':' off')); li._tr=tr;
-    li.innerHTML=`<span class="n">${on?EQ_HTML:(i+1)}</span><span class="tn">${esc(tr.title||'—')}</span><span class="tdx"><span class="td">${ok?(tr.duration?fmtTime(tr.duration):''):'not streamable'}</span><button type="button" class="iconbtn trdl" title="Buy or download this track" aria-label="Buy or download ${esc(tr.title||'this track')}">${icon('download')}</button></span>`;
+    li.innerHTML=`<span class="n">${on?EQ_HTML:(i+1)}</span><span class="tn">${esc(tr.title||'—')}</span><span class="tdx"><span class="td">${ok?(tr.duration?fmtTime(tr.duration):''):'not streamable'}</span><span class="trbs"><button type="button" class="iconbtn trlk likebtn" title="Like this track (wishlist and/or playlists)" aria-label="Like ${esc(tr.title||'this track')}">${icon('heart')}</button><button type="button" class="iconbtn trdl" title="Buy or download this track" aria-label="Buy or download ${esc(tr.title||'this track')}">${icon('download')}</button></span></span>`;
     li.querySelector('.trdl').onclick=e=>{ e.stopPropagation(); relTrackDlMenu(e.currentTarget,tr); };
+    { const lb=li.querySelector('.trlk'), on=isLiked(tr,'track'); lb._like={t:tr,scope:'track'}; lb.classList.toggle('on',on); lb.setAttribute('aria-pressed',String(on));
+      lb.onclick=e=>{ e.stopPropagation(); toggleLike(tr,e.currentTarget,'track'); }; }
     if(ok){ li.setAttribute('role','button'); li.tabIndex=0; li.title=on?'Now playing':'Play from this track to the end of the release, then continue the list';
       li.onclick=e=>{ e.stopPropagation(); if(!sameTrk(tr,curTrack()))playRelTracks(t,playable,playable.indexOf(tr)); }; }
     else { li.setAttribute('role','button'); li.setAttribute('aria-disabled','true'); li.tabIndex=-1; li.title='Bandcamp doesn’t offer a stream for this track'; }
@@ -1208,7 +1250,7 @@ function sameTrk(a,b){ if(!a||!b)return false;
 // A release's tracks as playable track objects (shared by the drop-down and next()).
 function relTrackObjs(d,t){
   const n=(d.tracks||[]).length;
-  return (d.tracks||[]).map((x,i)=>({title:x.title,album:d.title,artist:d.artist||t.artist,stream:x.stream,duration:x.duration,n_tracks:n,track_num:x.num||i+1,trackUrl:x.url||null,
+  return (d.tracks||[]).map((x,i)=>({title:x.title,album:d.title,artist:d.artist||t.artist,stream:x.stream,duration:x.duration,n_tracks:n,track_num:x.num||i+1,trackUrl:x.url||null,track_id:x.track_id||streamTid(x.stream)||null,
     releaseUrl:t.releaseUrl,artistUrl:t.artistUrl,art_id:t.art_id||d.art_id,item_id:d.item_id||t.item_id,item_type:d.item_type||t.item_type,band_id:d.band_id||t.band_id,genre_id:t.genre_id,tags:d.tags,rel:t.rel}));
 }
 // Buy / download one track of a release (drop-down line).
@@ -1230,7 +1272,9 @@ function relTrackDlMenu(anchor,tr){
 function releaseActIcons(acts,row,t,rt,trk,own){
   const fwd=cls=>()=>{ const b=row.querySelector('.acts .'+cls); if(b)b.click(); };
   const ab=(ic,lbl,tip,fn,on)=>{ const b=el('button','iconbtn'+(on?' on':'')); b.type='button'; b.innerHTML=icon(ic)+`<span class="albl">${esc(lbl)}</span>`; b.title=tip; b.setAttribute('aria-label',tip); b.onclick=e=>{ e.stopPropagation(); fn(e); }; acts.appendChild(b); return b; };
-  ab('heart','Like','Like (adds to your wishlist)',e=>toggleLike(t,e.currentTarget),isLiked(t));
+  { const lt=own?trk:t, ls=own?'track':'release';   // drop-down header: the RELEASE; a playlist's big row: its track
+    const hb=ab('heart',own?'Like':'Like release',own?'Like this track (wishlist and/or playlists)':'Like the whole release (adds the release to your wishlist)',e=>toggleLike(lt,e.currentTarget,ls),isLiked(lt,ls));
+    hb.classList.add('likebtn'); hb._like={t:lt,scope:ls}; hb.setAttribute('aria-pressed',String(isLiked(lt,ls))); }
   ab('heartOff','Not for me','Not for me — never show this artist again',fwd('dislk'));
   if(own){ bindCartBtn(ab('cart','Cart',CART_TIPS[0],()=>{}),{get:()=>trk,whole:false,tips:CART_TIPS,labels:['Cart','In cart']});
            ab('download','Download','Download — this track or the whole release',e=>dlChoiceMenu(e.currentTarget,trk)); }
@@ -1332,7 +1376,9 @@ function skipHeard(r){ const c=curTrack(); return r!==c&&((hidesHeard(PQ.type)&&
 function prev(){ if(audio.currentTime>3){audio.currentTime=0;return;}
   if(PQ.type==='following'&&PQ.cfg&&PQ.cfg.rel){ folStep(-1,false); return; }
   let p=PQ.i-1; while(p>=0 && PQ.list[p]._dead) p--; if(p>=0)_go(p); }
-function setPlayBtn(playing){ const b=$('bPlay'); if(b.dataset.st===(playing?'1':'0'))return; const first=!b.dataset.st; b.dataset.st=playing?'1':'0';
+function setPlayBtn(playing){ const b=$('bPlay');
+  document.querySelectorAll('.trow .rpause').forEach(x=>{ if(x.dataset.st!==(playing?'1':'0')){ x.dataset.st=playing?'1':'0'; x.innerHTML=icon(playing?'pause':'play'); x.setAttribute('aria-label',playing?'Pause':'Play'); } });
+  if(b.dataset.st===(playing?'1':'0'))return; const first=!b.dataset.st; b.dataset.st=playing?'1':'0';
   b.innerHTML=icon(playing?'pause':'play'); b.title=playing?'Pause (Space)':'Play (Space)'; b.setAttribute('aria-label',playing?'Pause':'Play');
   if(!first)replay(b,'morph');   // play ⇄ pause: the new glyph turns + scales in
   document.documentElement.classList.toggle('is-paused',!playing); }
@@ -1347,10 +1393,14 @@ let _skipGuard=0;
 audio.onerror=async()=>{ if(PQ.i<0||!PQ.list.length)return;
   const t=curTrack();
   if(t&&t._hq&&t.stream){ t._hq=null; syncHQBadge(t); audio.src=t.stream; audio.play().catch(()=>{}); return; }   // local file unplayable: stream it
-  if(t&&t.releaseUrl&&!t._refreshed){ t._refreshed=true;
-    try{ const d=await jget('/api/tracks?url='+encodeURIComponent(t.releaseUrl));
-      const tr=(d&&d.tracks||[]).filter(x=>x.stream); const m=tr.find(x=>x.title===t.title)||tr[0];
-      if(m&&curTrack()===t){ t.stream=m.stream; audio.src=m.stream; audio.play().catch(()=>{}); return; } }catch{}
+  // Re-resolve at most every 30 s per track (not just once ever: the fresh URL expires
+  // too after the next long idle). Resume where it stopped, and redo the waveforms.
+  if(t&&t.releaseUrl&&!(t._errAt&&Date.now()-t._errAt<30000)){ t._errAt=Date.now();
+    const pos=audio.currentTime||0, bad=audio.currentSrc||audio.src;
+    const fresh=t.stream&&t.stream!==bad?t.stream:await refreshStream(t);   // the waveform may have refreshed it already
+    if(fresh&&fresh!==bad&&curTrack()===t){ audio.src=fresh;
+      if(pos>1)audio.addEventListener('loadedmetadata',()=>{ try{ audio.currentTime=pos; }catch{} },{once:true});
+      audio.play().catch(()=>{}); applyWaveMode(); if(typeof syncRowWave==='function')syncRowWave(); return; }
   }
   if(_skipGuard++>=5)return; next(); };
 audio.ontimeupdate=()=>{ if(LIFE.hidden){ syncPosState(); return; }   // in the background only the lock-screen position matters
@@ -1392,18 +1442,16 @@ function reportNowPlaying(force){
     durationMs:Math.round(d*1000),positionMs:0,playing:!!(t&&audio.src&&!audio.paused&&!audio.ended),liked:!!(t&&isLiked(t)),canNext:!!t&&canGoNext(),canPrev:!!t};
   // Waveform for the notification's cover (drawn under the system seek bar, like
   // Mobile Digger): 150 bars, 0..100, once this track's peaks are known.
-  const pk=t&&t.stream?WAVE.cache[t.stream]:null;
+  const pk=t&&t.stream?cachedPeaks(t.stream):null;
   o.wave=pk?npWave(pk):'';
-  if(t&&t.stream&&!pk&&!_npWaveFailed.has(t.stream)){
-    const s=t.stream;
-    wavePeaks(s).then(()=>{ if(curTrack()===t)reportNowPlaying(); })
-      .catch(()=>{ _npWaveFailed.add(s); if(_npWaveFailed.size>200)_npWaveFailed.clear(); });   // one try per track
+  if(t&&t.stream&&!pk&&!waveBackoff(t.stream)){   // a failure backs off (wavePeaks), it isn't final
+    wavePeaks(t.stream,t).then(()=>{ if(curTrack()===t)reportNowPlaying(); }).catch(()=>{});
   }
   const key=JSON.stringify(o); if(key===_npKey&&!force)return; _npKey=key;
   o.positionMs=Math.round((audio.currentTime||0)*1000);
   try{ N.setNowPlaying(JSON.stringify(o)); }catch{}
 }
-const _npWaveMemo=new WeakMap(), _npWaveFailed=new Set();
+const _npWaveMemo=new WeakMap();
 function npWave(peaks){
   let s=_npWaveMemo.get(peaks); if(s)return s;
   const B=150, n=peaks.length, out=new Array(B);
@@ -1423,7 +1471,7 @@ window.__bcdMedia=function(action,arg){
       case 'next': if(PQ.list.length)next(); break;
       case 'prev': if(PQ.list.length)prev(); break;
       case 'seek': { const ms=+arg, d=audio.duration; if(isFinite(ms)&&isFinite(d)&&d>0){ audio.currentTime=Math.max(0,Math.min(d-.25,ms/1000)); SKIM.from=audio.currentTime; } break; }
-      case 'like': if(t)Promise.resolve(toggleLike(t,$('npLike'))).finally(syncLikeBtn); break;
+      case 'like': if(t)Promise.resolve(toggleLike(t,$('npLike'),null,{silent:true})).finally(syncLikeBtn); break;   // no UI on the lock screen: the remembered like choice
       case 'dislike': if(t)notForMeCurrent(); break;
     }
   }catch(e){ console.warn('media',e); }
@@ -1620,7 +1668,7 @@ function badgesHTML(t){
 const freeKindHTML=k=>k==='nyp'?`<span class="pbadge nyp" title="Name your price — $0 or more">${icon('coins')}NYP</span>`
   :`<span class="pbadge" title="${k==='free_download'?'Free download':'Free ($0)'}">${icon('gift')}Free</span>`;
 // The persisted shape of a track (playlists / liked / tags): keep ids so supporters, wishlist sync and recommendations keep working.
-const KEEP=['title','album','artist','stream','releaseUrl','artistUrl','art_id','item_id','item_type','band_id','genre_id','duration','tags','n_tracks'];
+const KEEP=['title','album','artist','stream','releaseUrl','artistUrl','art_id','item_id','item_type','band_id','genre_id','duration','tags','n_tracks','track_id','trackUrl'];
 // "· 6 tracks" / "· single" next to the release name (null when unknown).
 const ntrLabel=n=>n>1?n+' tracks':n===1?'single':'';
 function plTrack(t){const o={};KEEP.forEach(k=>{if(t[k]!=null)o[k]=t[k];});return o;}
@@ -2534,7 +2582,7 @@ async function openForYou(refresh,autoplay,seedOpt){
   if(_seq!==NAV_SEQ)return;
   bar();
   if(!d||!d.ok){ Q.list=[]; $('playAll').style.display='none'; errorBox($('rows'),(d&&d.error)||errMsg(err,'Couldn’t build your recommendations.'),()=>openForYou(refresh,autoplay)); return; }
-  Q.list=(d.tracks||[]).filter(t=>!isLiked(t)).map(t=>{ if(!t.rel)t.rel={url:t.releaseUrl,title:t.album||t.title};
+  Q.list=(d.tracks||[]).filter(t=>!likedRelease(t)).map(t=>{ if(!t.rel)t.rel={url:t.releaseUrl,title:t.album||t.title};
     if(t.why){ t.reason=t.why; delete t.why; }   // one reason per pick: the seed's `why`, else the feed's `reason`
     return t; });
   if(!Q.list.length){ $('playAll').style.display='none';
@@ -2620,7 +2668,7 @@ function markActed(t,kind){
 function actionsOf(t){
   const u=t&&t.releaseUrl; if(!u)return [];
   const ks=new Set(ACTED.get(u)||[]);
-  if(isLiked(t))ks.add('like');
+  if(likedRelease(t))ks.add('like');   // this release, or one of its tracks, is liked
   if((PLAYLISTS||[]).some(p=>(p.items||[]).some(it=>it.releaseUrl===u)))ks.add('playlist');
   if(CART.some(it=>it.url===u))ks.add('cart');   // any cart
   return [...ks];
@@ -2782,7 +2830,7 @@ function openLiked(){
   const mlt=(t,row)=>{ const a=row.querySelector('.acts'); if(!a||!(t.item_id||t.releaseUrl))return;
     const b=el('button','iconbtn mlt'); b.type='button'; b.innerHTML=icon('sparkle'); b.title='More like this — what its fans also bought'; b.setAttribute('aria-label',b.title);
     b.onclick=e=>{ e.stopPropagation(); navTo(()=>playSupporterRadio(t)); }; a.prepend(b); };
-  Q.list=LIKED.map(l=>({...plTrack(l),releaseUrl:l.url||l.releaseUrl})).filter(t=>t.stream||t.releaseUrl);renderRows({decorate:mlt});
+  Q.list=LIKED.map(l=>({...plTrack(l),releaseUrl:l.url||l.releaseUrl,_likeKind:likeKind(l)})).filter(t=>t.stream||t.releaseUrl);renderRows({decorate:mlt});
   if(LIKED.length)heroBtn(icon('sparkle')+' Discover from likes',()=>navTo(()=>openForYou(false,false,{seed:'likes'})));
 }
 /* ---------- My Feed: new releases from the artists & labels you follow ---------- */
@@ -3100,7 +3148,7 @@ function folHead(f,cfg){
   h.style.setProperty('--fol-bg',`url("${img.replace(/["\\\n\r]/g,'')}")`);   // server URL inside url("…"): strip quote / backslash / newlines
   const n=cfg?cfg.total:null, recent=cfg?cfg.discog.filter(it=>folAge(it)<=30).length:0;
   h.innerHTML=`<img class="fh-img" src="${esc(img)}" data-ph="${esc(f.artist||'?')}" alt="">
-    <div class="fh-txt"><div class="kicker">${f.source==='local'?'Followed in the app':'Following on Bandcamp'}</div><h2>${esc(f.artist||'—')}</h2>
+    <div class="fh-txt"><div class="kicker">${f.notFollowed?'In your folders · not followed':f.source==='local'?'Followed in the app':'Following on Bandcamp'}</div><h2>${esc(f.artist||'—')}</h2>
       <div class="fh-sub">${esc([f.location,n!=null?`${n} release${n!==1?'s':''}`:'loading…',recent?`${recent} in the last 30 days`:''].filter(Boolean).join(' · '))}</div>
       <div class="fh-acts"></div></div>`;
   const acts=h.querySelector('.fh-acts');
@@ -3121,8 +3169,8 @@ function folHead(f,cfg){
   if(f.artistUrl)b(icon('share'),'iconbtn',()=>shareArtist(f.artist,f.artistUrl),'Share this '+(f.is_label||/label|records|rec\b|music\b/i.test(f.artist||'')?'label':'artist / label'));
   if(f.band_id)bi('folder','Folders','btn',e=>folderMenu(e.currentTarget,f),'Put this artist/label in folders');
   const info=()=>acts.appendChild(infoBtn('Artist actions',()=>[['',acts.querySelectorAll('button')]]));
-  if(f.notFollowed){ b(icon('plus')+' Follow','btn',async()=>{ try{ const d=await jpost('/api/bc_follow',{action:'follow',band_id:f.band_id,artistUrl:f.artistUrl||''}); if(!d||d.ok===false)throw new Error((d&&d.error)||'not acknowledged'); toast('Following '+f.artist); FOL.data=null; MYFEED.data=null; openFollowing(true); }catch(e){ failToast('Couldn’t follow',e); } },'Follow on Bandcamp'); info(); return h; }
-  bi('x','Unfollow','btn unfollowbtn',()=>unfollow(f),f.source==='local'?'Stop following '+(f.artist||'')+' in the app':'Unfollow '+(f.artist||'')+' on Bandcamp');
+  // Follow ⇄ Following toggle (text CTA here): following opens the folder picker; unfollowing offers Undo.
+  followBtn(b('','btn',null),f,true);
   info();
   return h;
 }
@@ -3177,7 +3225,7 @@ function folRelEl(cfg,k){
   const need=fn=>async e=>{ const btn=e&&e.currentTarget; if(e)e.stopPropagation(); if(r.state!=='ok')await folLoadRel(cfg,k); const t=first(); if(t)fn(t,btn); else toast('Not streamable — open it on Bandcamp',true); };
   sec.querySelector('.frel-art').onclick=()=>folPlayRelease(cfg,k);
   sec.querySelector('.frel-title').onclick=()=>folPlayRelease(cfg,k);
-  sec.querySelector('.rlk').onclick=need((t,btn)=>toggleLike(t,btn));
+  sec.querySelector('.rlk').onclick=need((t,btn)=>toggleLike(t,btn,'release'));
   sec.querySelector('.rdl').onclick=need(t=>download({...t,_full:true}));
   sec.querySelector('.rsup').onclick=need(t=>navTo(()=>openSupporters(t)));
   sec.querySelector('.rcp').onclick=need(t=>copyRelease(t));
@@ -3194,7 +3242,7 @@ function folFillRel(cfg,k){
   if(r.state==='idle'||r.state==='loading'){ body.innerHTML=`<div class="frel-wait">${r.state==='loading'?'Loading tracks…':''}</div>`; return; }
   if(r.state==='empty'||!r.idx.length){ body.innerHTML='<div class="frel-wait">Not streamable here — open it on Bandcamp.</div>'; return; }
   const n=sec.querySelector('.frel-n'); if(n)n.textContent=` · ${r.idx.length} track${r.idx.length>1?'s':''}${r.secs?` · ${fmtTime(r.secs)}`:''}`;
-  const t0=cfg.list[r.idx[0]]; const lk=sec.querySelector('.rlk'); if(t0&&lk){ const on=isLiked(t0); lk.classList.toggle('on',on); lk.setAttribute('aria-pressed',String(on)); }
+  const t0=cfg.list[r.idx[0]]; const lk=sec.querySelector('.rlk'); if(t0&&lk){ const on=isLiked(t0,'release'); lk.classList.toggle('on',on); lk.setAttribute('aria-pressed',String(on)); }
   r.idx.forEach((i,j)=>{ const t=cfg.list[i]; const row=rowEl(t,i); row.classList.add('ftrow'); if(HEARD_TRACKS.has(heardTrackKey(t)))row.classList.add('played');
     row.querySelector('.ix').textContent=t.track_num||j+1;
     row.appendChild(rowSeek(t,i)); body.appendChild(row); });
@@ -3343,6 +3391,162 @@ function folderActionsMenu(anchor,fd){
   document.body.appendChild(m); placeMenu(m,anchor);
 }
 
+/* ---------- Follow toggle on discography pages + folder picker ----------
+   The artist / label page, a release page and the Following detail carry one Follow ⇄
+   Following toggle (user-plus / user-check). Signed in it's a Bandcamp follow
+   (/api/bc_follow), else an in-app follow (/api/follows): the same split the Following
+   page lists (bands / local) and unfollow() / refollow() use. Following opens folderPick():
+   a checkbox per folder (an artist can sit in several), "No folder", an inline New folder,
+   applied together with Done via /api/folders. Every toast offers Undo (a fresh follow's
+   Undo unfollows and takes it back out of the folders it was just put in). */
+const FOLLOW_BTNS=new Set();
+const followOnBc=s=>!!(s&&s.band_id)&&!!((ACCOUNT&&ACCOUNT.logged_in)||(FOL.data&&FOL.data.signed_in));
+let _folDataP=null;
+function ensureFollowData(){   // who you follow (the Following page's data, cached server-side)
+  if(FOL.data)return Promise.resolve(FOL.data);
+  return _folDataP||(_folDataP=jget('/api/following').then(d=>{ if(!FOL.data&&d&&d.ok!==false)FOL.data=d; return FOL.data; }).catch(()=>null).finally(()=>{ _folDataP=null; }));
+}
+function followOf(s){   // the follow entry for an artist/label, or null
+  if(!s)return null;
+  const bid=String(s.band_id||''), u=s.artistUrl?bandRoot(s.artistUrl):'';
+  const hit=x=>!!x&&((!!bid&&String(x.band_id||'')===bid)||(!!u&&!!x.artistUrl&&bandRoot(x.artistUrl)===u));
+  const f=folAll().find(hit); if(f)return f;
+  const l=(FOLLOWS||[]).find(hit); return l?{...l,source:'local'}:null;
+}
+const followSubjOf=s=>({band_id:s.band_id||null,artist:s.artist||s.name||'',artistUrl:s.artistUrl||'',image:s.image||null,art_id:s.art_id||null});
+function syncFollowBtn(b){
+  const s=b._fs, f=followOf(s), on=!!f, name=s.artist||'this artist', lbl=on?'Following':'Follow';
+  b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on));
+  b.innerHTML=icon(on?'userCheck':'userPlus')+(b._txt||b.classList.contains('ico')?' '+lbl:'');   // hero .ico keeps its words in the DOM at font-size 0
+  b.setAttribute('aria-label',on?`Following ${name} — tap to unfollow`:`Follow ${name}`);
+  b.title=on?`Following ${f.source==='local'?'in the app':'on Bandcamp'} — tap to unfollow`:`Follow ${followOnBc(s)?'on Bandcamp':'in the app'}, then pick folders`;
+  b.dataset.tip=lbl; b.dataset.state=on?(f.source==='local'?'Following in the app':'Following on Bandcamp'):'Not followed';
+}
+function syncFollowBtns(){ FOLLOW_BTNS.forEach(b=>{ if(!b.isConnected){ FOLLOW_BTNS.delete(b); return; } syncFollowBtn(b); }); }
+// Turn a button into the Follow toggle for artist/label `s` ({band_id, artist, artistUrl, image?, art_id?}).
+function followBtn(b,s,withText){
+  b._fs=followSubjOf(s); b._txt=!!withText; b.classList.add('followbtn');
+  b.onclick=e=>{ e.stopPropagation(); followToggle(b); };
+  FOLLOW_BTNS.add(b); syncFollowBtn(b);
+  if(!FOL.data)ensureFollowData().then(()=>{ if(b.isConnected)syncFollowBtn(b); });
+  return b;
+}
+async function followToggle(b){
+  if(b._busy)return; b._busy=true; b.classList.add('busy');
+  try{
+    await ensureFollowData();
+    const s=b._fs, f=followOf(s);
+    if(f){ await unfollow(f); return; }   // toast with Undo (refollow)
+    const nf=await followSubj(s); if(!nf)return;
+    toast(`Following ${nf.artist||'it'}`,false,{label:'Undo',fn:()=>undoFollow(nf,[],[])});
+    if(view.type==='following'&&FOL.ui&&FOL.cfg&&FOL.cfg.key===folKey(nf)){ FOL.cfg.f=followOf(nf)||nf; folSelect(FOL.cfg.f,false); }   // Following detail: redraw its header
+    const a=b.isConnected?b:document.querySelector('.fol-head .followbtn');
+    folderPick(a,nf,{fresh:true});
+  }finally{ b._busy=false; b.classList.remove('busy'); syncFollowBtns(); }
+}
+async function followSubj(s){
+  const onBc=followOnBc(s), name=s.artist||'this artist';
+  try{
+    const d=onBc?await jpost('/api/bc_follow',{action:'follow',band_id:s.band_id,artistUrl:s.artistUrl||''})
+               :await jpost('/api/follows',{action:'add',track:{artist:name,artistUrl:s.artistUrl||'',art_id:s.art_id,band_id:s.band_id,source:'local'}});
+    if(!d||d.ok===false)throw new Error((d&&d.error)||'not acknowledged');
+    if(d.follows){ FOLLOWS=d.follows; syncFollowNav(); }
+    MYFEED.data=null; FOLNEW.map=null;
+    const f={...s,artist:name,source:onBc?'bandcamp':'local'};
+    if(FOL.data){ const k=onBc?'bands':'local', L=FOL.data[k]||(FOL.data[k]=[]); if(!L.some(x=>folKey(x)===folKey(f)))L.unshift(f); }
+    if(view.type==='following'&&FOL.ui){ FOL.ui.renderList(); $('heroSub').textContent=folHeroSub(); }
+    syncFollowBtns(); return f;
+  }catch(e){ failToast('Couldn’t follow '+name,e); return null; }
+}
+// Undo for the follow toggle / picker: unfollow (when `unfollowToo`), take it out of `added`, put it back in `removed`.
+async function undoFollow(f,added,removed,keepFollow){
+  const name=f.artist||'this artist';
+  try{
+    if(!keepFollow){
+      const onBc=f.source!=='local'&&!!f.band_id;
+      const d=onBc?await jpost('/api/bc_follow',{action:'unfollow',band_id:f.band_id,artistUrl:f.artistUrl||''})
+                 :await jpost('/api/follows',{action:'remove',key:(f.artistUrl||f.artist)});
+      if(!d||d.ok===false)throw new Error((d&&d.error)||'not acknowledged');
+      if(d.follows){ FOLLOWS=d.follows; syncFollowNav(); }
+      MYFEED.data=null; folDrop(f);
+    }
+    for(const id of added||[])await folderCall({action:'remove',id,band_id:f.band_id});
+    for(const id of removed||[])await folderCall({action:'add',id,members:[folMember(f)]});
+    if(view.type==='following'&&FOL.ui){ FOL.ui.renderFolders(); FOL.ui.renderList(); }
+    syncFollowBtns();
+    toast(keepFollow?'Folders restored':`Not following ${name}`+((added||[]).length?' · taken out of the folders':''));
+  }catch(e){ failToast('Couldn’t undo',e); }
+}
+/* The folder picker: compact popover (a bottom sheet on phones, via the .menu sheet CSS).
+   One checkbox per folder, pre-checked where the artist already is; "No folder" clears
+   them; New folder creates one and ticks it. Nothing changes until Done (one Undo). */
+async function folderPick(anchor,f,o){
+  o=o||{};
+  if(!f||!f.band_id)return;   // folders hold Bandcamp ids
+  await loadFolders();
+  closeMenu(); const m=el('div','menu cartpick folpick'); _menu=m; m.setAttribute('role','dialog'); m.setAttribute('aria-label','Choose folders');
+  const name=f.artist||'this artist', bid=String(f.band_id);
+  const isIn=fd=>(fd.members||[]).some(x=>String(x.band_id)===bid);
+  const staged=new Map();   // folder id -> wanted (absent: as it is)
+  const want=fd=>staged.has(fd.id)?staged.get(fd.id):isIn(fd);
+  const hdr=el('div','menuhdr'); hdr.textContent=o.fresh?'Followed · add to folders?':'Folders'; m.appendChild(hdr);
+  const who=el('div','cp-who'); who.innerHTML=`<b>${esc(name)}</b><span>${esc(o.fresh?(f.source==='local'?'Following in the app':'Following on Bandcamp'):'Pick one or more folders')}</span>`; m.appendChild(who);
+  const list=el('div','cp-list'); list.setAttribute('role','group'); list.setAttribute('aria-label','Folders'); m.appendChild(list);
+  const nw=el('div','cp-new'); nw.innerHTML=`<input type="text" maxlength="80" placeholder="New folder…" aria-label="New folder name"><button type="button" class="cp-create">${icon('plus')}Create</button>`; m.appendChild(nw);
+  const foot=el('div','cp-foot'); m.appendChild(foot);
+  const inp=nw.querySelector('input'), cb=nw.querySelector('.cp-create');
+  const create=async()=>{ const nm=inp.value.trim(); if(!nm){ inp.focus(); return; }
+    const have=FOL.folders.find(x=>x.name.trim().toLowerCase()===nm.toLowerCase());
+    if(have){ staged.set(have.id,true); inp.value=''; draw(have.id); return; }
+    cb.disabled=true;
+    try{ const d=await folderCall({action:'create',name:nm}); inp.value=''; staged.set(d.id,true); draw(d.id); }
+    catch(e){ failToast('Couldn’t create the folder',e); } finally{ cb.disabled=false; } };
+  cb.onclick=e=>{ e.stopPropagation(); create(); };
+  inp.onkeydown=e=>{ e.stopPropagation(); if(e.key==='Enter'){ e.preventDefault(); create(); } else if(e.key==='Escape')closeMenu(); };
+  const fname=id=>{ const x=FOL.folders.find(fd=>fd.id===id); return x?x.name:''; };
+  const names=ids=>ids.map(fname).filter(Boolean).join(', ');
+  const apply=async()=>{
+    const adds=[], rems=[];
+    FOL.folders.forEach(fd=>{ if(!staged.has(fd.id))return; const w=staged.get(fd.id), was=isIn(fd); if(w&&!was)adds.push(fd.id); else if(!w&&was)rems.push(fd.id); });
+    closeMenu();
+    if(!adds.length&&!rems.length)return;
+    try{
+      for(const id of adds)await folderCall({action:'add',id,members:[folMember(f)]});
+      for(const id of rems)await folderCall({action:'remove',id,band_id:f.band_id});
+      if(view.type==='following'&&FOL.ui){ FOL.ui.renderFolders(); FOL.ui.renderList(); }
+      const what=[adds.length?(o.fresh?'in ':'added to ')+names(adds):'',rems.length?'removed from '+names(rems):''].filter(Boolean).join(' · ');
+      toast(o.fresh?`Following ${name} · ${what}`:`${name}: ${what}`,false,{label:'Undo',fn:()=>undoFollow(f,adds,rems,!o.fresh)});
+    }catch(e){ failToast('Couldn’t update the folders',e); }
+  };
+  function draw(fresh){
+    list.innerHTML='';
+    const none=!FOL.folders.some(want);
+    const nb=el('button','cp-cart cp-none '+(none?'on':'off')); nb.type='button'; nb.setAttribute('role','menuitemradio'); nb.setAttribute('aria-checked',String(none));
+    nb.innerHTML=`<span class="cp-box">${none?icon('check',2.5):''}</span><span class="cp-name">No folder</span><span class="cp-meta">${o.fresh?'just follow':''}</span>`;
+    nb.onclick=e=>{ e.stopPropagation(); FOL.folders.forEach(fd=>staged.set(fd.id,false)); draw(); };
+    list.appendChild(nb);
+    FOL.folders.forEach(fd=>{ const on=want(fd);
+      const b=el('button','cp-cart '+(on?'on':'off')+(fd.id===fresh?' fresh':'')); b.type='button'; b.setAttribute('role','menuitemcheckbox'); b.setAttribute('aria-checked',String(on));
+      b.innerHTML=`<span class="cp-box">${on?icon('check',2.5):''}</span><span class="cp-name">${icon('folder')}${esc(fd.name)}</span><span class="cp-meta">${(fd.members||[]).length}</span>`;
+      b.onclick=e=>{ e.stopPropagation(); staged.set(fd.id,!on); draw(); };
+      list.appendChild(b); });
+    if(!FOL.folders.length){ const e=el('div','fp-empty'); e.textContent='No folders yet — name one below.'; list.appendChild(e); }
+    foot.innerHTML='';
+    const changed=FOL.folders.some(fd=>staged.has(fd.id)&&staged.get(fd.id)!==isIn(fd));
+    const ob=el('button','cp-link'); ob.type='button'; ob.innerHTML=icon('star')+'Open Following'; ob.onclick=e=>{ e.stopPropagation(); closeMenu(); navTo(()=>openFollowing(false)); };
+    if(view.type!=='following')foot.appendChild(ob); else foot.appendChild(el('span','cp-link'));
+    const done=el('button','cp-done'); done.type='button'; done.textContent=changed?'Done':(o.fresh?'Skip':'Close'); done.onclick=e=>{ e.stopPropagation(); apply(); }; foot.appendChild(done);
+  }
+  draw();
+  document.body.appendChild(m);
+  m.style.maxHeight='min(480px,84vh)'; m.style.overflow='auto';
+  { const r=anchor&&anchor.isConnected&&anchor.offsetParent?anchor.getBoundingClientRect():null, h=m.offsetHeight, W=window.innerWidth, H=window.innerHeight;
+    const top=!r?(H-h)/2:r.bottom+8+h<=H-8?r.bottom+8:Math.max(8,r.top-h-8);   // header buttons: below the button, else above
+    m.style.top=Math.max(8,top)+'px'; m.style.left=Math.max(8,Math.min(r?r.right-m.offsetWidth:(W-m.offsetWidth)/2,W-m.offsetWidth-8))+'px'; }
+  if(!PHONE.matches){ const x=m.querySelector('.cp-cart:not(.cp-none)')||m.querySelector('.cp-cart'); if(x)x.focus(); }
+  return m;
+}
+
 /* ---------- bulk add: paste names → review matches → follow + file into a folder ---------- */
 const BULK={rows:[],busy:false};
 function bulkModal(){
@@ -3453,13 +3657,16 @@ async function bulkApply(){
    seeks on release). touch-action:pan-y keeps vertical list scrolling working. */
 const RW={row:null,cv:null,peaks:null,stream:'',drag:null,last:0};   // row strip + shared peaks
 const MW={cv:null,drag:null};                                          // mini-player strip (phone)
-const rwKey=u=>String(u||'').split('?')[0];   // stream URLs carry per-request tokens
+const rwKey=u=>streamKey(u);   // stream URLs carry per-request (expiring) tokens: key by track id
 // Peaks of the track that is ACTUALLY playing, shared by the row and mini strips.
+// Same track again (e.g. its stale URL was just refreshed): retry unless loaded,
+// loading, or backing off after a failure — a failure is never final.
 function ensureCurPeaks(){
   const t=curTrack(); const k=t&&t.stream?rwKey(t.stream):'';
-  if(RW.stream===k)return;
-  RW.stream=k; RW.peaks=k?(WAVE.cache[t.stream]||null):null;   // new track: never show the previous shape
-  if(k&&!RW.peaks){ const want=t.stream; wavePeaks(want).then(p=>{ if(RW.stream===rwKey(want)){ RW.peaks=p; drawAllWaves(); } }).catch(()=>{}); }
+  if(RW.stream===k&&(!k||RW.peaks||RW.busy||waveBackoff(t.stream)))return;
+  RW.stream=k; RW.peaks=k?cachedPeaks(t.stream):null;   // new track: never show the previous shape
+  if(k&&!RW.peaks){ RW.busy=true; wavePeaks(t.stream,t).then(p=>{ if(RW.stream===k){ RW.peaks=p; drawAllWaves(); } }).catch(()=>{}).finally(()=>{ if(RW.stream===k)RW.busy=false; }); }
+  else RW.busy=false;
 }
 function syncRowWave(){
   // The strip sits on the playing track's own entry: inside an open album /
@@ -3506,6 +3713,10 @@ function drawRowWave(){ if(RW.cv)stripDraw(RW,RW.cv); }
 function drawMiniWave(){ if(!MW.cv)return; const on=!!(curTrack()&&curTrack().stream); MW.cv.parentElement.style.visibility=on?'':'hidden'; if(on)stripDraw(MW,MW.cv); }
 function drawAllWaves(){ if(LIFE.hidden)return; drawRowWave(); drawMiniWave(); }
 LIFE.onFg.push(()=>{ if(WAVE.on)drawWave(); drawAllWaves(); });   // canvases skipped drawing while hidden
+// Back in front after a while: forget waveform back-offs and fetch what's missing now
+// (a stale stream URL gets re-resolved inside wavePeaks).
+LIFE.onFg.push(()=>{ WAVE.fail={}; const t=curTrack(); if(!t||!t.stream||cachedPeaks(t.stream))return;
+  applyWaveMode(); syncRowWave(); reportNowPlaying(); });
 // Tap / drag to scrub; seeks on release (st = RW or MW, which holds the drag state).
 function waveInput(w,st,redraw){
   const frac=e=>{ const r=w.getBoundingClientRect(); return Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)); };
@@ -3532,6 +3743,9 @@ function setupMiniPlayer(){
   const b=el('button','iconbtn minidl'); b.type='button'; b.innerHTML=icon('download'); b.title='Download…'; b.setAttribute('aria-label','Download this track or the whole release');
   b.onclick=e=>{ e.stopPropagation(); dlChoiceMenu(e.currentTarget,curTrack()); };
   pl.appendChild(b);
+  const ap=el('button','iconbtn miniaddpl'); ap.type='button'; ap.innerHTML=icon('plus'); ap.title='Add to playlist'; ap.setAttribute('aria-label','Add this track to a playlist');
+  ap.onclick=e=>{ e.stopPropagation(); const t=curTrack(); if(t)addToPlaylistMenu(e.currentTarget,t); else toast('Nothing playing'); };
+  pl.appendChild(ap);
   drawMiniWave();
 }
 let _rowIO=null, _rowSeen=false;
@@ -3619,7 +3833,7 @@ async function unfollow(f){
     if(!d||d.ok===false)throw new Error((d&&d.error)||'not acknowledged');
     if(d.follows){ FOLLOWS=d.follows; syncFollowNav(); }
     MYFEED.data=null;
-    const pos=folDrop(f);
+    const pos=folDrop(f); syncFollowBtns();
     toast(`Unfollowed ${name}${onBc?' on Bandcamp':''}`,false,{label:'Undo',fn:()=>refollow(f,pos)});
   }catch(e){ failToast('Couldn’t unfollow '+name,e,()=>unfollow(f)); }
 }
@@ -3633,7 +3847,7 @@ async function refollow(f,pos){
     MYFEED.data=null;
     if(FOL.data&&pos){ const arr=FOL.data[pos.list]||(FOL.data[pos.list]=[]); if(!arr.some(x=>folKey(x)===folKey(f)))arr.splice(Math.min(pos.i,arr.length),0,f); }
     if(view.type==='following'&&FOL.ui){ FOL.ui.renderList(); folSelect(f,false); }
-    toast('Following '+(f.artist||'again'));
+    syncFollowBtns(); toast('Following '+(f.artist||'again'));
   }catch(e){ failToast('Couldn’t follow '+(f.artist||'it')+' again',e,()=>refollow(f,pos)); }
 }
 // Remove a follow from the Following browser without reloading it; select the next one.
@@ -3851,7 +4065,7 @@ async function playSupporterRadio(t){
   if(err){ Q.list=[]; $('playAll').style.display='none'; errorBox($('rows'),'Couldn’t build the radio: '+errMsg(err),()=>playSupporterRadio(t)); return; }
   if(!d||!d.ok||!(d.tracks||[]).length){ Q.list=[]; $('playAll').style.display='none'; stateBox($('rows'),esc((d&&d.error)||'Not enough supporters to build a radio for this one.')); return; }
   const fo=freeOnly();
-  Q.list=d.tracks.filter(x=>!isLiked(x));
+  Q.list=d.tracks.filter(x=>!likedRelease(x));
   const st=d.stats||{};
   setHero('radio','Supporter radio',`Fans of “${t.album||t.title}” also bought · from ${st.mined||0} supporters’ crates`,t.art_id?artUrl(t.art_id,16):null,{kicker:'Supporters'});
   heroBtn(icon('users')+' Supporters',()=>navTo(()=>openSupporters(t)));
@@ -4149,6 +4363,16 @@ function streamNodes(box,items,done){
 }
 // Track rows: skips tracks taken out of Q.list meanwhile (Not for me) and numbers by position.
 function streamRows(box,items,mk,done){ return streamNodes(box,items.map(t=>()=>Q.list.indexOf(t)>=0?mk(t):null),done); }
+/* Back to top: a small floating button once the list is scrolled ~3 screens down. */
+(function backToTop(){
+  const sc=()=>document.querySelector('.main');
+  const b=el('button','iconbtn totop'); b.type='button'; b.innerHTML=icon('chevron'); b.title='Back to top'; b.setAttribute('aria-label','Back to top');
+  b.onclick=()=>{ const m=sc(); if(m)m.scrollTo({top:0,behavior:MOTION.ok?'smooth':'auto'}); };
+  if(document.readyState!=='loading')document.body.appendChild(b); else document.addEventListener('DOMContentLoaded',()=>document.body.appendChild(b));
+  let raf=0;
+  document.addEventListener('scroll',e=>{ const m=sc(); if(e.target!==m||raf)return; raf=requestAnimationFrame(()=>{ raf=0;
+    b.classList.toggle('on',m.scrollTop>m.clientHeight*3); }); },{capture:true,passive:true});
+})();
 function renderRows(opt){
   const box=$('rows'); cancelRowStream(box); box.innerHTML='';
   $('playAll').style.display=Q.list.length?'':'none';
@@ -4179,7 +4403,7 @@ function appendRows(tracks,startIndex){
 const fmtDate=ts=>{ if(!ts)return''; const d=new Date(ts*1000); return d.toLocaleDateString(undefined,{month:'short',day:'numeric'}); };
 function rowEl(t,i){
   const row=el('div','trow');t._row=row;
-  const _a=anchorTrack(); if(_a&&(_a===t||(t.stream&&t.stream===_a.stream))){ row.classList.add('playing'); queueMicrotask(syncAlbumDrop); }
+  const _a=anchorTrack(); if(_a&&(_a===t||(t.stream&&_a.stream&&streamKey(t.stream)===streamKey(_a.stream)))){ row.classList.add('playing'); queueMicrotask(syncAlbumDrop); }
   queueMicrotask(()=>applyHeardMark(t,row));
   queueMicrotask(()=>fitTitle(row.querySelector('.tt')));   // heard: kept (badge) or passed (hidden / grayed + 'heard')
   const liked=isLiked(t);
@@ -4199,6 +4423,7 @@ function rowEl(t,i){
     <div class="acts">
       <button class="iconbtn lk ${liked?'on':''}" aria-pressed="${liked}" title="Like (also adds to your Bandcamp wishlist)">${icon('heart')}</button>
       <button class="iconbtn dislk" title="Not for me — never show this artist again">${icon('heartOff')}</button>
+      <button class="iconbtn rpause" title="Pause / play (Space)" aria-label="${audio.paused?'Play':'Pause'}">${icon(audio.paused?'play':'pause')}</button>
       <button class="iconbtn skimbtn rskim${SKIM.on?' on':''}" aria-pressed="${SKIM.on}" title="Skim on/off — play a slice of each track, then move on (S)" aria-label="Skim">${icon('next')}</button>
       <button class="iconbtn artp" title="Artist page — browse their releases in the app">${icon('user')}</button>
       <button class="iconbtn sup" title="Supporters — who bought this, and what else they bought">${icon('users')}</button>
@@ -4226,6 +4451,7 @@ function rowEl(t,i){
   row.querySelector('.lk').onclick=e=>toggleLike(t,e.currentTarget);
   row.querySelector('.dislk').onclick=e=>{ e.stopPropagation(); dislikeTrack(t); };
   row.querySelector('.rskim').onclick=e=>{ e.stopPropagation(); toggleSkim(); };
+  row.querySelector('.rpause').onclick=e=>{ e.stopPropagation(); togglePlay(); };
   row.querySelector('.sup').onclick=()=>navTo(()=>openSupporters(t));
   row.querySelector('.artp').onclick=e=>{ e.stopPropagation(); openArtistOf(t); };
   row.querySelector('.addpl').onclick=e=>addToPlaylistMenu(e.currentTarget,t);
@@ -4346,6 +4572,7 @@ async function playAlbum(t){
   const tracks=d.tracks.filter(x=>x.stream).map(x=>({title:x.title,track_num:x.num,album:d.title,artist:d.artist,stream:x.stream,duration:x.duration,releaseUrl:url,artistUrl:t.artistUrl,n_tracks:d.tracks.length,
     art_id:t.art_id||d.art_id,rel:t.rel,item_id:d.item_id||t.item_id,item_type:d.item_type||t.item_type,band_id:d.band_id||t.band_id,genre_id:t.genre_id,tags:d.tags}));
   setHero('disc',d.title||t.title,`${d.artist} · ${tracks.length} tracks`,(t.art_id||d.art_id)?artUrl(t.art_id||d.art_id,16):null,{kicker:'Release'});view.type='album';view.cfg=null;
+  { const bid=d.band_id||t.band_id; if(bid)followBtn(heroBtn(icon('userPlus')+' Follow',null),{band_id:bid,artist:d.artist||t.artist||'',artistUrl:t.artistUrl||bandRoot(url),art_id:t.art_id||d.art_id}); }   // follow the release's artist/label (+ folders)
   heroBtn(icon('users')+' Supporters',()=>navTo(()=>openSupporters(tracks[0]||t)));
   heroBtn(icon('external')+' Open on Bandcamp',()=>openExt(url));
   heroBtn(icon('share')+' Share',()=>shareRelease({...t,releaseUrl:url,album:d.title||t.album,artist:d.artist||t.artist}));
@@ -4389,6 +4616,7 @@ async function openArtistOf(t){
 async function openArtist(bandId,name){
   view.type='artist';const _seq=++NAV_SEQ;view.cfg={bandId,name,discog:[],di:0,exhausted:false};
   setHero('disc',name||'Artist','Whole discography · latest first',null,{kicker:'Artist / label'});
+  const fb=followBtn(heroBtn(icon('userPlus')+' Follow',null),{band_id:bandId,artist:name||''});   // Follow ⇄ Following (+ folder picker)
   activeNav('navSearch');$('filters').classList.remove('show');
   loadingBox($('rows'),'Loading discography…');
   let d,err; try{ d=await jget('/api/band?band_id='+encodeURIComponent(bandId)); }catch(e){ err=e; }
@@ -4397,7 +4625,8 @@ async function openArtist(bandId,name){
     errorBox($('rows'),'Couldn’t load the discography: '+((d&&d.error)||errMsg(err)),()=>openArtist(bandId,name)); return; }
   if(!d||!(d.items||[]).length){ Q.list=[]; view.cfg.exhausted=true; $('playAll').style.display='none'; stateBox($('rows'),'No releases found.'); return; }
   view.cfg.discog=d.items; view.cfg.name=d.name||name;
-  { const u=d.url||bandRoot((d.items[0]||{}).url||(d.items[0]||{}).item_url||''); if(u)heroBtn(icon('share')+' Share',()=>shareArtist(view.cfg.name,u)); }
+  { const u=d.url||bandRoot((d.items[0]||{}).url||(d.items[0]||{}).item_url||''); if(u)heroBtn(icon('share')+' Share',()=>shareArtist(view.cfg.name,u));
+    fb._fs.artist=view.cfg.name||fb._fs.artist; if(u)fb._fs.artistUrl=u; if(!fb._fs.art_id&&d.items[0])fb._fs.art_id=d.items[0].art_id||null; if(fb.isConnected)syncFollowBtn(fb); }
   Q.list=[]; $('playAll').style.display='none';
   loadingBox($('rows'),'Loading tracks…');   // keep the skeleton until the first release lands (was a blank list)
   let started=false, first=true;
@@ -4425,29 +4654,147 @@ async function loadArtistNext(autoplay){
 }
 
 /* ---------- like ---------- */
-function isLiked(t){ return !!(t&&LIKED.some(l=>(l.url&&l.url===t.releaseUrl)||(!l.url&&l.stream&&l.stream===t.stream))); }
+/* Likes are exact: a TRACK like (row / drop-down track line / player / notification
+   heart) wishlists just that track on Bandcamp (item_type 't', the track's own id);
+   a RELEASE like (drop-down header / release card heart) wishlists the release.
+   LIKED entries carry kind:'track'|'release' (+ track_id); entries saved before
+   that are release likes. Unliking removes exactly the stored entry and its wishlist item. */
+// A track's own Bandcamp id: known, a single-track release's id, or read off its preview URL.
+function trackIdOf(t){ if(!t)return ''; if(t.track_id)return String(t.track_id);
+  if(String(t.item_type||'').startsWith('t')&&t.item_id)return String(t.item_id); return streamTid(t.stream); }
+const likeKind=l=>l&&l.kind==='track'?'track':'release';
+const likeScopeOf=t=>t&&t._likeKind==='release'?'release':'track';   // Liked-view rows of release likes act on the release
+function likedEntry(t,scope){
+  if(!t)return null;
+  scope=scope||likeScopeOf(t);
+  const u=t.releaseUrl||t.url;
+  const relHit=l=>likeKind(l)==='release'&&(l.url?l.url===u:!!(l.stream&&t.stream&&streamKey(l.stream)===streamKey(t.stream)));
+  if(scope==='release')return LIKED.find(relHit)||null;
+  const id=trackIdOf(t);
+  return LIKED.find(l=>{ if(likeKind(l)!=='track')return false;
+      const lid=l.track_id?String(l.track_id):''; if(lid&&id)return lid===id;
+      return !!u&&l.url===u&&normT(l.title)===normT(t.title); })
+    ||(String(t.item_type||'').startsWith('t')?LIKED.find(relHit):null)||null;   // a single-track release IS the track
+}
+function isLiked(t,scope){ return !!likedEntry(t,scope); }
+const likedRelease=t=>!!(t&&t.releaseUrl&&LIKED.some(l=>l&&l.url===t.releaseUrl));   // anything on this release liked
+// The track's id when only its release is known (no stream yet): from the tracklist.
+async function resolveTrackId(t){
+  if(!t||!t.releaseUrl)return '';
+  const d=await albumTracks(t.releaseUrl); if(!d)return '';
+  const tr=d.tracks||[];
+  const m=(t.stream&&tr.find(x=>x.stream&&streamKey(x.stream)===streamKey(t.stream)))||tr.find(x=>normT(x.title)===normT(t.title))||(tr.length===1?tr[0]:null);
+  return m?String(m.track_id||streamTid(m.stream)||''):'';
+}
 // Heart pop: a springy scale + ring burst on the tapped heart (and the player's).
 function popLike(btn){ if(!MOTION.ok)return; [btn,$('npLike')].forEach(b=>{ if(b&&b.isConnected){ replay(b,'pop'); clearTimeout(b._popT); b._popT=setTimeout(()=>b.classList.remove('pop'),MOTION.dur4+80); } }); }   // drop the class once played: it must not linger
-async function toggleLike(t,btn){
-  const liked=isLiked(t);
-  if(!liked&&btn)popLike(btn);
+// Every visible heart follows LIKED (a like from the player lights the row too).
+function syncLikeHearts(){
+  (Q.list||[]).forEach(x=>{ const b=x&&x._row&&x._row.isConnected&&x._row.querySelector(':scope > .acts .lk'); if(b){ const on=isLiked(x); b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on)); } });
+  document.querySelectorAll('.likebtn').forEach(b=>{ if(!b._like)return; const on=isLiked(b._like.t,b._like.scope); b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on)); });
+}
+/* Heart tap. Already liked: unlike right away. A track not liked yet: ask what to do —
+   Wishlist (the like) · Playlist… · Both (remembered for next time). opts.silent (the
+   lock-screen / notification heart, nothing on screen) applies the remembered choice. */
+async function toggleLike(t,btn,scope,opts){
+  if(!t)return;
+  scope=scope||likeScopeOf(t);
+  if(scope==='track'&&!likedEntry(t,'track')){
+    if(opts&&opts.silent)return likeApply(t,btn,likePrefs().mode,likePrefs().pls,'');
+    return likeChooser(btn,t);
+  }
+  return setLike(t,btn,scope);
+}
+const likePrefs=()=>{ try{ const p=JSON.parse(localStorage.getItem('likePrefs')||'{}'); return {mode:['wish','pl','both'].includes(p.mode)?p.mode:'wish',pls:Array.isArray(p.pls)?p.pls:[]}; }catch{ return {mode:'wish',pls:[]}; } };
+function likeApply(t,btn,mode,pls,newName){
+  const ids=(pls||[]).filter(id=>PLAYLISTS.some(p=>String(p.id)===String(id)));
+  if(mode!=='wish'&&!ids.length&&!newName)mode='wish';   // nothing to add to: just like it
+  const jobs=[];
+  if(mode!=='wish')jobs.push(addToPlaylists(t,ids,newName));
+  if(mode!=='pl')jobs.push(setLike(t,btn,'track'));
+  return Promise.all(jobs);
+}
+async function addToPlaylists(t,ids,newName){
+  const names=[];
+  try{
+    if(newName){ const d=await jpost('/api/playlists',{action:'create',name:newName}); PLAYLISTS=d.playlists||PLAYLISTS;
+      const nid=(d&&d.id!=null)?d.id:(PLAYLISTS[0]&&PLAYLISTS[0].id); if(nid!=null)ids=[...ids,nid]; }
+    for(const id of ids){ const p=PLAYLISTS.find(x=>String(x.id)===String(id)); if(!p)continue;
+      const d=await jpost('/api/playlists',{action:'add_track',id:p.id,track:plTrack(t)}); PLAYLISTS=d.playlists||PLAYLISTS; names.push(p.name); }
+    if(names.length){ beacon('playlist',t); renderPlaylistNav(); toast('Added to '+names.join(', ')); }
+  }catch(e){ failToast('Couldn’t add to the playlist',e); }
+}
+// The "what does this like do?" chooser (popover; a bottom sheet on phones via .menu).
+function likeChooser(anchor,t){
+  closeMenu(); const m=el('div','menu cartpick likepick'); _menu=m; m.setAttribute('role','dialog'); m.setAttribute('aria-label','Like this track');
+  const pref=likePrefs(); let mode=pref.mode; const picked=new Set(pref.pls.map(String).filter(id=>PLAYLISTS.some(p=>String(p.id)===id)));
+  const hdr=el('div','menuhdr'); hdr.textContent='Like this track'; m.appendChild(hdr);
+  const who=el('div','cp-who'); who.innerHTML=`<b>${esc(t.title||'—')}</b><span>${esc(t.artist||'')}</span>`; m.appendChild(who);
+  const seg=el('div','seg cp-scope'); seg.setAttribute('role','group'); seg.setAttribute('aria-label','Add it to');
+  [['wish','Wishlist'],['pl','Playlist…'],['both','Both']].forEach(([k,l])=>{ const b=el('button'); b.type='button'; b.textContent=l; b._k=k;
+    b.onclick=e=>{ e.stopPropagation(); mode=k; draw(); }; seg.appendChild(b); });
+  m.appendChild(seg);
+  const list=el('div','cp-list'); list.setAttribute('role','group'); list.setAttribute('aria-label','Playlists'); m.appendChild(list);
+  const nw=el('div','cp-new'); nw.innerHTML=`<input type="text" maxlength="80" placeholder="New playlist…" aria-label="New playlist name">`; m.appendChild(nw);
+  const inp=nw.querySelector('input');
+  const foot=el('div','cp-foot'); m.appendChild(foot);
+  const done=()=>{ const nn=mode==='wish'?'':inp.value.trim(), pls=[...picked];
+    if(mode!=='wish'&&!pls.length&&!nn){ inp.focus(); toast('Pick a playlist (or type a new one)',true); return; }
+    try{ localStorage.setItem('likePrefs',JSON.stringify({mode,pls})); }catch{}
+    closeMenu(); likeApply(t,anchor,mode,pls,nn); };
+  inp.onkeydown=e=>{ e.stopPropagation(); if(e.key==='Enter'){ e.preventDefault(); done(); } else if(e.key==='Escape')closeMenu(); };
+  function draw(){
+    seg.querySelectorAll('button').forEach(b=>{ const on=b._k===mode; b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on)); });
+    const pl=mode!=='wish'; list.style.display=nw.style.display=pl?'':'none';
+    list.innerHTML='';
+    if(pl)PLAYLISTS.forEach(p=>{ const id=String(p.id), on=picked.has(id);
+      const b=el('button','cp-cart '+(on?'on':'off')); b.type='button'; b.setAttribute('role','menuitemcheckbox'); b.setAttribute('aria-checked',String(on));
+      b.innerHTML=`<span class="cp-box">${on?icon('check',2.5):''}</span><span class="cp-name">${esc(p.name)}</span><span class="cp-meta">${(p.items||[]).length}</span>`;
+      b.onclick=e=>{ e.stopPropagation(); if(on)picked.delete(id); else picked.add(id); draw(); };
+      list.appendChild(b); });
+    foot.innerHTML='';
+    const note=el('span','cp-link'); note.textContent=mode==='wish'?(ACCOUNT&&ACCOUNT.logged_in?'Adds this track to Liked + your Bandcamp wishlist':'Adds this track to Liked'):mode==='both'?'Liked + wishlist, and the playlists':'Only the playlists (not liked)'; foot.appendChild(note);
+    const ok=el('button','cp-done'); ok.type='button'; ok.textContent='Done'; ok.onclick=e=>{ e.stopPropagation(); done(); }; foot.appendChild(ok);
+  }
+  draw();
+  document.body.appendChild(m);
+  m.style.maxHeight='min(480px,84vh)'; m.style.overflow='auto';
+  { const r=anchor&&anchor.isConnected&&anchor.offsetParent?anchor.getBoundingClientRect():null, h=m.offsetHeight, W=window.innerWidth, H=window.innerHeight;
+    const top=!r?(H-h)/2:r.top-h-8>=8?r.top-h-8:Math.min(r.bottom+8,H-h-8);   // above the button (player is at the bottom), else below
+    m.style.top=Math.max(8,top)+'px'; m.style.left=Math.max(8,Math.min(r?r.left:(W-m.offsetWidth)/2,W-m.offsetWidth-8))+'px'; }
+  const first=seg.querySelector('button.on')||seg.querySelector('button'); if(first)first.focus();
+}
+// Like / unlike exactly one thing (scope 'track' | 'release') and mirror it to the wishlist.
+async function setLike(t,btn,scope){
+  scope=scope||likeScopeOf(t);
+  const had=likedEntry(t,scope);
+  if(!had&&btn)popLike(btn);
+  const kind=had?likeKind(had):scope;
+  let tid=had?(had.track_id?String(had.track_id):''):'';
+  if(!had&&kind==='track'){ tid=trackIdOf(t)||await resolveTrackId(t).catch(()=>''); if(tid&&!t.track_id)t.track_id=tid; }
+  const body=had?{...had,action:'remove'}:{action:'add',kind,url:t.releaseUrl,title:t.title,album:t.album,artist:t.artist,
+    stream:t.stream,artistUrl:t.artistUrl,art_id:t.art_id,item_id:t.item_id,item_type:t.item_type,band_id:t.band_id,genre_id:t.genre_id,
+    track_id:tid||null,trackUrl:t.trackUrl||null};
   let d;
-  try{ d=await jpost('/api/like',{action:liked?'remove':'add',url:t.releaseUrl,title:t.title,album:t.album,artist:t.artist,
-    stream:t.stream,artistUrl:t.artistUrl,art_id:t.art_id,item_id:t.item_id,item_type:t.item_type,band_id:t.band_id,genre_id:t.genre_id}); }
-  catch(e){ failToast(liked?'Couldn’t remove the like':'Couldn’t like this',e,()=>toggleLike(t,btn)); return; }
+  try{ d=await jpost('/api/like',body); }
+  catch(e){ failToast(had?'Couldn’t remove the like':'Couldn’t like this',e,()=>setLike(t,btn,scope)); return; }
   if(d && d.collection) LIKED=d.collection; $('likedCnt').textContent=LIKED.length;
-  const now=isLiked(t);
+  const now=isLiked(t,scope);
   beacon(now?'like':'unlike',t); refreshKeptRows(t.releaseUrl);
   if(btn){ btn.classList.toggle('on',now); btn.setAttribute('aria-pressed',String(now)); }
-  syncLikeBtn();
+  syncLikeHearts(); syncLikeBtn();
   if(now&&view.type==='smartfeed'){ const gone=Q.list.filter(x=>x.releaseUrl===t.releaseUrl); Q.list=Q.list.filter(x=>x.releaseUrl!==t.releaseUrl); removeRows(gone); }
-  if(ACCOUNT&&ACCOUNT.logged_in&&t.item_id&&t.band_id){
+  // What was added is exactly what gets removed: the stored entry's own ids.
+  const src=had||body, trackLike=kind==='track';
+  const wid=trackLike?(src.track_id||tid):src.item_id, band=src.band_id||t.band_id;
+  const what=trackLike?'track':'release';
+  if(ACCOUNT&&ACCOUNT.logged_in&&wid&&band){
     try{
-      const w=await jpost('/api/wishlist',{action:liked?'remove':'add',item_id:t.item_id,item_type:t.item_type||'a',band_id:t.band_id});
-      if(w&&w.ok) toast(now?'Liked · added to your Bandcamp wishlist':'Removed from Liked & wishlist');
+      const w=await jpost('/api/wishlist',{action:had?'remove':'add',item_id:wid,item_type:trackLike?'t':(src.item_type||'a'),band_id:band});
+      if(w&&w.ok) toast(now?`Liked · ${what} added to your Bandcamp wishlist`:'Removed from Liked & wishlist');
       else if(w&&w.error) toast('Liked locally · wishlist sync failed: '+w.error,true);
     }catch(e){ toast('Wishlist sync failed: '+errMsg(e),true); }
-  } else if(now) toast('Liked');
+  } else if(now) toast(ACCOUNT&&ACCOUNT.logged_in&&trackLike&&!wid?'Liked · couldn’t find this track on Bandcamp, so it isn’t on your wishlist':'Liked');
   if(view.type==='liked')openLiked();
 }
 
@@ -5192,7 +5539,7 @@ function openMoreMenu(){
   document.body.appendChild(m);
 }
 /* ---- row action sheet: forwards to the row's own (hidden) buttons so behaviour is identical ---- */
-const ROW_LBL={mlt:'More like this',lk:'Like (adds to your wishlist)',dislk:'Not for me — never show this artist again',sup:'Supporters',alb:'Play full release',addpl:'Add to playlist…',tagbtn:'Tag…',cp:'Copy release name',bc:'Open on Bandcamp',dl:'Download',crt:'Add to cart',djswap:'Swap for another track'};
+const ROW_LBL={mlt:'More like this',lk:'Like this track (wishlist and/or playlists)',dislk:'Not for me — never show this artist again',sup:'Supporters',alb:'Play full release',addpl:'Add to playlist…',tagbtn:'Tag…',cp:'Copy release name',bc:'Open on Bandcamp',dl:'Download',crt:'Add to cart',djswap:'Swap for another track'};
 function openRowSheet(row,t){
   closeMenu(); const m=el('div','menu sheet'); _menu=m;
   const h=el('div','sheet-h rowhead'); h.innerHTML=`<img src="${esc(artFor(t,3))}" alt=""><div><b>${esc(t.title||'—')}</b><span>${esc(t.artist||'')}</span></div>`; m.appendChild(h);

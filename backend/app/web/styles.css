@@ -1088,18 +1088,18 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
 
 /* ---------- playing-row waveform (scrub in the list) ---------- */
 .trow.playing{flex-wrap:wrap;row-gap:4px}
-.rowave{flex:1 0 100%;position:relative;height:40px;margin:0 0 2px;cursor:pointer;touch-action:pan-y;user-select:none;-webkit-user-select:none;animation:waveFade .5s ease both}
+.rowave{flex:1 0 100%;position:relative;height:52px;margin:0 0 2px;cursor:pointer;touch-action:pan-y;user-select:none;-webkit-user-select:none;animation:waveFade .5s ease both}
 .rowave canvas{display:block;width:100%;height:100%}
 .rowave .rwt{position:absolute;bottom:-1px;font-size:10px;font-variant-numeric:tabular-nums;color:var(--c-text-2);background:var(--c-bg);border-radius:3px;padding:0 3px;pointer-events:none;opacity:.85}
 .rowave .rwt0{left:0}.rowave .rwt1{right:0}
 .rowave .rwtip{position:absolute;top:-22px;transform:translateX(-50%);font-size:11px;font-variant-numeric:tabular-nums;background:var(--c-surface-3);color:var(--c-text);border:1px solid var(--c-border-strong);border-radius:5px;padding:1px 6px;pointer-events:none;opacity:0;transition:opacity var(--t-fast);white-space:nowrap;z-index:2}
 .rowave.dragging .rwtip{opacity:1}
 @media (hover:hover){.rowave:hover .rwtip{opacity:1}}
-@media (max-width:760px){.rowave{height:48px}}
+@media (max-width:760px){.rowave{height:62px}}
 
 /* waveform on the playing line of an album / compilation drop-down */
 .albdrop-tr.on{flex-wrap:wrap;row-gap:4px}
-.albdrop-tr .rowave{height:36px;margin:2px 0 0}
+.albdrop-tr .rowave{height:47px;margin:2px 0 0}
 .trow.playing:has(> .rowave) > .rseek{display:none}
 
 /* ---------- desktop: the mini-player extras never show ---------- */
@@ -1154,7 +1154,14 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
 .albdrop-tr .tdx .trdl{width:28px;height:24px;padding:0;margin-right:-6px;opacity:.75}
 .albdrop-tr .tdx .trdl .ic{width:15px;height:15px}
 .albdrop-tr .tdx .trdl:hover{opacity:1;color:var(--c-accent)}
-@media (max-width:760px){ .albdrop-head .albdrop-acts .iconbtn{width:40px;height:40px} .albdrop-tr .tdx .trdl{width:44px;height:34px} }
+/* per-track like heart on each drop-down line (next to buy / download) */
+.albdrop-tr .tdx .trbs{display:flex;align-items:center}
+.albdrop-tr .tdx .trlk{width:28px;height:24px;padding:0;opacity:.75}
+.albdrop-tr .tdx .trlk .ic{width:15px;height:15px}
+.albdrop-tr .tdx .trlk:hover{opacity:1;color:var(--c-pink)}
+.albdrop-tr .tdx .trlk.on{opacity:1;color:var(--c-pink)}
+.albdrop-tr .tdx .trlk.on .ic{fill:var(--c-pink);stroke:var(--c-pink)}
+@media (max-width:760px){ .albdrop-head .albdrop-acts .iconbtn{width:40px;height:40px} .albdrop-tr .tdx .trdl{width:44px;height:34px} .albdrop-tr .tdx .trlk{width:40px;height:34px} }
 /* drop-down header: long names wrap (2 lines), every action icon fits on one row */
 .albdrop-head .albdrop-name{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.3}
 .albdrop-head .albdrop-acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(32px,1fr));overflow:visible;margin:0}
@@ -1428,11 +1435,25 @@ html[data-navdir=back]::view-transition-new(main){animation-name:vtInBack}
 .cartpick .cp-foot{display:flex;align-items:center;gap:6px;padding:4px 4px 2px}
 .cartpick .cp-link{flex:1;color:var(--c-text-2);font-size:var(--fs-sm)!important;display:inline-flex;align-items:center;gap:6px}
 .cartpick .cp-done{flex:none;background:var(--c-accent)!important;color:var(--c-on-accent)!important;border-radius:var(--r-pill)!important;padding:6px 18px!important;font-weight:700;justify-content:center}
+/* like chooser (Wishlist · Playlist… · Both) — reuses the cart picker's parts */
+.likepick .cp-scope{align-self:stretch;display:flex}
+.likepick .cp-scope button{flex:1;justify-content:center;padding:6px 10px}
+.likepick .cp-link{cursor:default;font-size:var(--fs-xs)!important;color:var(--c-text-3)}
 .cartbar{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center;width:100%}
 .cartseg{flex-wrap:wrap;max-width:100%}
 .cartseg button{max-width:220px;overflow:hidden;text-overflow:ellipsis}
 #heroActs .btn.cartbuy{background:var(--c-accent);border-color:var(--c-accent);color:var(--c-on-accent);font-weight:700}
 #heroActs .btn.cartbuy:hover{filter:brightness(1.08);color:var(--c-on-accent)}
+/* Follow ⇄ Following toggle (artist / release headers, Following detail) + its folder picker (.folpick reuses .cartpick) */
+.followbtn.busy{opacity:.6;pointer-events:none}
+.fh-acts .followbtn:not(.on){background:var(--c-accent);border-color:var(--c-accent);color:var(--c-on-accent);font-weight:700}
+.fh-acts .followbtn.on{background:var(--c-accent-soft);border-color:var(--c-accent-line);color:var(--c-accent)}
+.fh-acts .followbtn.on:hover{border-color:var(--c-danger);color:var(--c-danger);background:var(--c-danger-soft)}
+.folpick .cp-name .ic{width:14px;height:14px;margin:0 6px 0 0;vertical-align:-2px;color:var(--c-text-3)}
+.folpick .cp-cart:hover .cp-name .ic{color:inherit}
+.folpick .cp-none .cp-box{border-radius:50%}
+.folpick .cp-none .cp-name{color:var(--c-text-2)}
+.folpick .fp-empty{padding:6px 10px;font-size:var(--fs-xs);color:var(--c-text-3)}
 .cartfail{display:flex;flex-direction:column;gap:3px;margin:6px 0 8px;font-size:var(--fs-sm)}
 @media (max-width:760px){
   .menu.cartpick{max-width:none;min-width:0}
@@ -1643,3 +1664,50 @@ body:has(> .menu.legend) .infobtn{color:var(--c-accent)}
 .player.full #npDlRel .icsub{position:static;margin-left:-6px;align-self:flex-end;margin-bottom:12px;background:transparent}
 .player.full #npDlRel .icsub .ic{width:13px!important;height:13px!important}
 
+
+/* ---- mini player: add to playlist (next to download & heart) ---- */
+.miniaddpl{display:none}
+@media (max-width:760px){
+  .player:not(.full){grid-template-columns:44px minmax(0,1fr) 40px 40px 44px 44px 44px;
+    grid-template-areas:"mwave mwave mwave mwave mwave mwave mwave" "art m addpl dl play next like"}
+  .player:not(.full) .miniaddpl{display:inline-flex;grid-area:addpl;width:40px;height:44px;padding:0;align-items:center;justify-content:center}
+  .player.full .miniaddpl{display:none}
+}
+
+/* ---- the playing row's pause button: only on the playing row ---- */
+.trow:not(.playing) .acts>.rpause{display:none}
+
+/* ---- phone: the PLAYING row — title & artist in full (wrapping, never cut), and a
+   compact 2-column x 3-row button grid in line with them:
+   Pause · Like / Not for me · Skim / More · Tracklist ---- */
+@media (max-width:760px){
+  .trow.playing{display:grid;grid-template-columns:52px minmax(0,1fr) 32px 32px;column-gap:8px;row-gap:2px;align-items:start}
+  .trow.playing > .ti,.trow.playing > .acts{display:contents}
+  .trow.playing > .artwrap{grid-column:1;grid-row:1/4;align-self:start}
+  .trow.playing .tt{grid-column:2;grid-row:1;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;
+    display:block;-webkit-line-clamp:unset;font-size:15px!important;line-height:1.25;margin:0}
+  .trow.playing .ar{grid-column:2;grid-row:2;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;display:block}
+  .trow.playing .meta{grid-column:2;grid-row:3;flex-wrap:wrap;max-height:none;overflow:visible;row-gap:3px}
+  .trow.playing .meta .reason,.trow.playing .meta .why{white-space:normal;overflow:visible;text-overflow:clip}
+  .trow.playing .acts>.rpause,.trow.playing .acts>.lk,.trow.playing .acts>.dislk,.trow.playing .acts>.rskim,
+  .trow.playing .acts>.morebtn,.trow.playing > .albdrop-btn{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;order:0}
+  .trow.playing .acts .ic,.trow.playing > .albdrop-btn .ic{width:17px;height:17px}
+  .trow.playing .acts>.rpause{grid-column:3;grid-row:1}
+  .trow.playing .acts>.lk{grid-column:4;grid-row:1}
+  .trow.playing .acts>.dislk{grid-column:3;grid-row:2}
+  .trow.playing .acts>.rskim{grid-column:4;grid-row:2}
+  .trow.playing .acts>.morebtn{grid-column:3;grid-row:3}
+  .trow.playing > .albdrop-btn{grid-column:4;grid-row:3;margin:0;justify-self:start}
+  .trow.playing > .albdrop-btn.one{visibility:hidden}
+  .trow.playing > .side2{grid-column:2/-1;grid-row:4;flex-direction:row;align-items:center;justify-content:flex-start;gap:10px;max-width:none}
+  .trow.playing > .rowacts,.trow.playing > .rowave,.trow.playing > .albdrop{grid-column:1/-1}
+}
+
+/* ---- back to top ---- */
+.totop{position:fixed;right:16px;bottom:calc(var(--player-h,120px) + 18px);z-index:60;width:44px;height:44px;border-radius:50%;
+  background:var(--c-surface-3,#1f2633);border:1px solid var(--c-border-strong,#2c3442);color:var(--c-text);box-shadow:0 6px 18px rgba(0,0,0,.35);
+  display:inline-flex;align-items:center;justify-content:center;opacity:0;transform:translateY(12px) scale(.9);pointer-events:none;
+  transition:opacity var(--dur-2,.2s) var(--ease-out,ease),transform var(--dur-2,.2s) var(--ease-out,ease)}
+.totop .ic{transform:rotate(180deg);width:20px;height:20px}
+.totop.on{opacity:1;transform:none;pointer-events:auto}
+@media (prefers-reduced-motion:reduce){.totop{transition:none}}

@@ -626,6 +626,7 @@ def tralbum_tracks(band_id: int, tralbum_id: int, tralbum_type: str = "a",
                 continue
             tracks.append({
                 "title": t.get("title"),
+                "track_id": t.get("track_id") or t.get("id"),
                 "stream": stream,
                 "duration": t.get("duration"),
                 "track_num": t.get("track_num"),
@@ -812,7 +813,7 @@ def item_stream(it: dict, tracklists: dict | None) -> dict | None:
     the response's `tracklists`, keyed "<tralbum_type><tralbum_id>" (e.g.
     "a51927773", "t486113382"), each a list of {id, title, artist, duration,
     file: {"mp3-128": url}}. Prefer the entry matching featured_track.
-    Returns {"stream", "title", "duration"} or None.
+    Returns {"stream", "title", "duration"[, "track_id"]} or None.
     """
     if not isinstance(it, dict) or not isinstance(tracklists, dict):
         return None
@@ -827,7 +828,8 @@ def item_stream(it: dict, tracklists: dict | None) -> dict | None:
         f = t.get("file") if isinstance(t.get("file"), dict) else {}
         url = f.get("mp3-128") or f.get("mp3-v0")
         if url:
-            return {"stream": url, "title": t.get("title"), "duration": t.get("duration")}
+            return {"stream": url, "title": t.get("title"), "duration": t.get("duration"),
+                    **({"track_id": t["id"]} if t.get("id") else {})}
     return None
 
 
@@ -845,6 +847,7 @@ def collection_item_to_track(it: dict, tracklists: dict | None = None) -> dict |
         "album": title,
         "artist": _first(it, "band_name", "artist"),
         "stream": st.get("stream"),
+        "track_id": st.get("track_id"),
         "duration": st.get("duration") or it.get("featured_track_duration"),
         "releaseUrl": url,
         "artistUrl": _first(it, "band_url"),

@@ -88,6 +88,8 @@ def _story_track(e: dict, tracks_by_id: dict) -> dict | None:
         "rel": {"url": e.get("item_url"), "title": e.get("item_title")},
         "art_id": e.get("item_art_id"),
         "stream": stream,
+        # the featured track's own id (a like wishlists just this track)
+        "track_id": ft if (stream and isinstance(ft, (int, str))) else None,
         "duration": tl.get("duration") or e.get("featured_track_duration"),
         "item_id": e.get("tralbum_id") or e.get("item_id"),
         "item_type": e.get("tralbum_type") or "a",

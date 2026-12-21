@@ -188,7 +188,7 @@ class ItemStreamTests(unittest.TestCase):
         it = {"tralbum_type": "a", "tralbum_id": 100, "featured_track": 2}
         self.assertEqual(api.item_stream(it, TRACKLISTS),
                          {"stream": "https://s/2.mp3", "title": "Banger",
-                          "duration": 300.5})
+                          "duration": 300.5, "track_id": 2})
 
     def test_falls_back_to_first_playable(self):
         it = {"tralbum_type": "a", "tralbum_id": 100, "featured_track": 999}

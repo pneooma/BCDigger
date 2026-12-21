@@ -159,6 +159,27 @@ class _BandcampOnlyRedirect(urllib.request.HTTPRedirectHandler):
 _PROXY_OPENER = urllib.request.build_opener(_BandcampOnlyRedirect)
 
 
+def _like_track_id(v) -> str | None:
+    """A Bandcamp track id from a like body (int or digit string), else None."""
+    s = str(v).strip() if isinstance(v, (int, str)) and not isinstance(v, bool) else ""
+    return s if s.isdigit() and len(s) <= 20 else None
+
+
+def _like_key(c) -> tuple:
+    """Identity of a Liked entry. Track likes are keyed by the track id (or, when
+    it couldn't be resolved, release URL + normalized title); release likes —
+    including every entry stored before `kind` existed — by the release URL."""
+    if not isinstance(c, dict):
+        return ("?", id(c))
+    url = c.get("url") or ""
+    if c.get("kind") == "track":
+        tid = _like_track_id(c.get("track_id"))
+        if tid:
+            return ("t", tid)
+        return ("tt", url, " ".join(str(c.get("title") or "").lower().split()))
+    return ("r", url)
+
+
 def _qstr(q: dict, name: str, default: str = "", maxlen: int = MAX_TEXT_LEN) -> str:
     """First value of query param `name`, stripped and length-capped."""
     v = q.get(name, [default])
@@ -655,6 +676,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "upstream too large"}, 502)
         except urllib.error.HTTPError as e:
             _log(f"stream_proxy: {url} -- HTTP {e.code} {e.reason}")
+            # Bandcamp preview URLs are signed and expire (403/404/410 once the
+            # token is stale): answer 410 + expired so the client re-resolves a
+            # fresh URL from the release page instead of retrying a dead one.
+            if e.code in (401, 403, 404, 410):
+                return self._json({"ok": False, "expired": True,
+                                   "error": f"upstream HTTP {e.code}"}, 410)
             return self._json({"ok": False, "error": f"upstream HTTP {e.code}"}, 502)
         except (urllib.error.URLError, OSError, ValueError) as e:
             _log(f"stream_proxy: {url} -- {e}")
@@ -1850,15 +1877,25 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(res)
 
     def _api_like(self) -> None:
-        """Like a release: record it in the local Liked list. (The frontend
-        separately mirrors it to the Bandcamp wishlist when signed in.)"""
+        """Like a track or a release: record the exact choice in the local Liked
+        list. (The frontend separately mirrors it to the Bandcamp wishlist when
+        signed in — the track itself for a track like, the release for a
+        release like.)
+
+        Body: {action: "add"|"remove", kind: "track"|"release", url (the
+        release URL), track_id (track likes), title, …}. Entries stored before
+        `kind` existed are release likes. A remove drops exactly the entry with
+        the same identity (see _like_key) and returns it as `removed`, so the
+        caller can un-wishlist precisely what was added."""
         body = self._read_body()
         url = str(body.get("url") or "").strip()
         if not url:
             return self._json({"ok": False, "error": "missing url"}, 400)
         if len(url) > MAX_URL_LEN:
             return self._json({"ok": False, "error": "url too long"}, 400)
-        item = {"url": url, "title": body.get("title") or "",
+        kind = "track" if body.get("kind") == "track" else "release"
+        track_url = _bstr(body.get("trackUrl"))
+        item = {"url": url, "kind": kind, "title": body.get("title") or "",
                 "artist": body.get("artist") or "", "item_id": body.get("item_id"),
                 "item_type": body.get("item_type"), "band_id": body.get("band_id"),
                 "genre_id": body.get("genre_id"), "album": body.get("album") or "",
@@ -1866,16 +1903,22 @@ class Handler(BaseHTTPRequestHandler):
                 "art_id": body.get("art_id"),
                 # epoch of the like: recent likes weigh more as feed seeds (C5)
                 "added_at": int(time.time())}
+        if kind == "track":
+            item["track_id"] = _like_track_id(body.get("track_id"))
+            if track_url and len(track_url) <= MAX_URL_LEN:
+                item["trackUrl"] = track_url
+        key = _like_key(item)
         with _STATE_LOCK:
             coll = STATE["collection"]
             if body.get("action") == "remove":
-                coll = [c for c in coll if c.get("url") != url]
+                removed = [c for c in coll if _like_key(c) == key]
+                coll = [c for c in coll if _like_key(c) != key]
                 STATE["collection"] = coll
                 _persist("collection", coll)
-                return self._json({"ok": True, "liked": False,
+                return self._json({"ok": True, "liked": False, "removed": removed,
                                    "collection_count": len(coll), "collection": coll})
 
-            if not any(c.get("url") == url for c in coll):
+            if not any(_like_key(c) == key for c in coll):
                 coll.append(item)
                 STATE["collection"] = coll
                 _persist("collection", coll)

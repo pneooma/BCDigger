@@ -1174,7 +1174,9 @@ async function renderRelDrop(panel,row,t){
   const frag=document.createDocumentFragment();
   // header: the release name on its own line, then every release action as an icon
   const head=el('div','albdrop-head');
-  head.innerHTML=`<div class="albdrop-name" title="${esc(releaseName(rt))}"><b>${esc(d.title||t.album||'Release')}</b> <span>${all.length} track${all.length!==1?'s':''}${secs?' · '+fmtTime(secs):''}</span></div><div class="albdrop-acts"></div>`;
+  head.innerHTML=`<div class="albdrop-acts"></div>`;
+  // the release's length goes on the row, after the track count
+  if(secs&&!t.rel_secs){ t.rel_secs=secs; const nt=row.querySelector('.ar .ntr'); if(nt)nt.textContent='· '+ntrLabel(all.length)+' · '+fmtTime(secs); }
   releaseActIcons(head.querySelector('.albdrop-acts'),row,t,rt,cur&&cur.releaseUrl===t.releaseUrl?cur:(playable[0]||t),false);
   frag.appendChild(head);
   all.forEach((tr,i)=>{ const ok=!!tr.stream, on=ok&&sameTrk(tr,cur);
@@ -1274,10 +1276,9 @@ function relTrackDlMenu(anchor,tr){
 function releaseActIcons(acts,row,t,rt,trk,own){
   const fwd=cls=>()=>{ const b=row.querySelector('.acts .'+cls); if(b)b.click(); };
   const ab=(ic,lbl,tip,fn,on)=>{ const b=el('button','iconbtn'+(on?' on':'')); b.type='button'; b.innerHTML=icon(ic)+`<span class="albl">${esc(lbl)}</span>`; b.title=tip; b.setAttribute('aria-label',tip); b.onclick=e=>{ e.stopPropagation(); fn(e); }; acts.appendChild(b); return b; };
-  { const lt=own?trk:t, ls=own?'track':'release';   // drop-down header: the RELEASE; a playlist's big row: its track
-    const hb=ab('heart',own?'Like':'Like release',own?'Like this track (wishlist and/or playlists)':'Like the whole release (adds the release to your wishlist)',e=>toggleLike(lt,e.currentTarget,ls),isLiked(lt,ls));
-    hb.classList.add('likebtn'); hb._like={t:lt,scope:ls}; hb.setAttribute('aria-pressed',String(isLiked(lt,ls))); }
-  ab('heartOff','Not for me','Not for me — never show this artist again',fwd('dislk'));
+  // Like / Not for me live on the row itself (its button grid) — not repeated here.
+  { const sk=ab('next','Skim','Skim on/off — play a slice of each track, then move on (S)',()=>toggleSkim(),SKIM.on);
+    sk.classList.add('skimbtn'); sk.setAttribute('aria-pressed',String(SKIM.on)); }
   if(own){ bindCartBtn(ab('cart','Cart',CART_TIPS[0],()=>{}),{get:()=>trk,whole:false,tips:CART_TIPS,labels:['Cart','In cart']});
            ab('download','Download','Download — this track or the whole release',e=>dlChoiceMenu(e.currentTarget,trk)); }
   else { bindCartBtn(ab('cart','Cart release','',()=>{}),{get:()=>rt,whole:true,exact:true,labels:['Cart release','In cart'],
@@ -2145,7 +2146,7 @@ const FF={packs:null, pack:lsGet('ff_pack')||'dance-all', slice:lsGet('ff_slice'
   deep:lsGet('ff_deep')==='1', bucket:'curated', surprise:false, last:null};
 if(!FF_SLICES.some(([k])=>k===FF.slice))FF.slice='top';
 function ffUrl(cfg){
-  const p=new URLSearchParams({pack:cfg.pack,slice:cfg.slice,bucket:cfg.bucket,max:'60',cursor:String(cfg.cursor||0)});
+  const p=new URLSearchParams({pack:cfg.pack,slice:cfg.slice,bucket:cfg.bucket,max:String(cfg.max||FF_PAGE),cursor:String(cfg.cursor||0)});
   if(cfg.deep)p.set('deep','1'); if(cfg.surprise)p.set('mode','surprise');
   if(cfg.sess)p.set('sess',cfg.sess);   // one visit: a new one skips what you've already seen
   p.set('hide_heard',hidesHeard('freefinds')?'1':'0');   // hidden here anyway: the server skips them
@@ -2173,8 +2174,15 @@ const ffPackLabel=()=>{ const ids=ffSel(); if(!ids.length)return 'All dance';
   return ids.length<=2?ids.map(lab).join(' + '):`${lab(ids[0])} + ${ids.length-1} more`; };
 let _ffPackT=0;
 // Fetch the next page for a Free Finds cfg; returns the tracks not already in `have`.
+// One request per page: a second caller (scroll auto-load, the play queue extending)
+// while a page is in flight waits for that same request instead of firing a duplicate
+// — duplicates queue up behind each other on the server and double the wait.
 async function ffMore(cfg,have){
-  const d=await jget(ffUrl(cfg));
+  const u=ffUrl(cfg);
+  if(cfg._inflight&&cfg._inflightUrl===u){ await cfg._inflight.catch(()=>{}); const seen=new Set((have||[]).map(t=>t.releaseUrl)); return ffTracks(FF.last).filter(t=>!seen.has(t.releaseUrl)); }
+  cfg._inflightUrl=u; cfg._inflight=jget(u);
+  let d; try{ d=await cfg._inflight; } finally{ if(cfg._inflightUrl===u){ cfg._inflight=null; cfg._inflightUrl=null; } }
+  if(cfg.max&&cfg.max<FF_PAGE)cfg.max=FF_PAGE;   // a small first page (fast first rows), then full pages
   // The cursor points right after what was served: a short (even empty) page keeps it
   // in place and the next call digs further back in time. Only `exhausted` ends it.
   const c=parseInt(d&&d.cursor); cfg.cursor=Number.isFinite(c)?c:((cfg.cursor||0)+60);
@@ -2188,13 +2196,15 @@ async function ffMore(cfg,have){
 const ffVisible=ts=>ts.filter(t=>!isExcludedT(t)&&!(hidesHeard('freefinds')&&isPassed(t))&&!(hidesKept('freefinds')&&hasAction(t))).length;
 // Keep fetching (bounded) until there are `want` visible new rows or the pool is
 // exhausted everywhere back in time. onDig(cfg) runs before each extra fetch.
-const FF_FILL_TRIES=6;
-async function ffFill(cfg,have,want,onDig){
+const FF_FILL_TRIES=10;   // 20-release pages: up to ~200 scanned before giving up on a fill
+const FF_PAGE=20;   // small pages: each one comes back quickly and is shown as it lands
+async function ffFill(cfg,have,want,onDig,onPage){
   const out=[];
   for(let i=0;i<FF_FILL_TRIES;i++){
     if(i&&onDig&&onDig(cfg)===false)break;   // the view changed meanwhile
     const fresh=await ffMore(cfg,[...(have||[]),...out]);
     out.push(...fresh);
+    if(onPage&&fresh.length&&onPage(fresh)===false)break;   // show each page as it arrives
     if(cfg.exhausted||ffVisible(out)>=want)break;
   }
   return out;
@@ -2264,7 +2274,7 @@ async function openFreeFinds(keepVisit){
   // A visit = one fresh look at Free Finds (launch, nav, refresh, new pack): the server
   // then serves releases you haven't seen yet. Back keeps the visit (same list again).
   const sess=keepVisit&&FF.sess?FF.sess:(FF.sess=Date.now().toString(36)+Math.random().toString(36).slice(2,8));
-  view.cfg={pack:FF.pack,slice:FF.slice,deep:FF.deep,bucket:FF.bucket,surprise:FF.surprise,cursor:0,exhausted:false,sess};
+  view.cfg={pack:FF.pack,slice:FF.slice,deep:FF.deep,bucket:FF.bucket,surprise:FF.surprise,cursor:0,exhausted:false,sess,max:8};
   view.reopen=()=>openFreeFinds(true); view.refresh=()=>openFreeFinds();
   activeNav('navFreeFinds'); $('filters').classList.remove('show');
   const sub=()=>`${ffPackLabel()} · ${FF.surprise?'surprise pool':FF_SLICES.find(([k])=>k===FF.slice)[1].toLowerCase()} · free downloads & name-your-price`;
@@ -2278,11 +2288,15 @@ async function openFreeFinds(keepVisit){
   let tracks;
   // A page whose rows are mostly listened / kept: fetch more (bounded) before showing it.
   const dig=c=>{ if(_seq!==NAV_SEQ)return false; loadingBox($('rows'),c.back?'Going further back in time…':'Digging deeper for releases you haven’t heard…'); };
-  try{ tracks=await ffFill(view.cfg,[],12,dig); }
+  let shown=false;
+  const onPage=fresh=>{ if(_seq!==NAV_SEQ)return false;
+    if(!shown){ if(!ffVisible(fresh))return; shown=true; Q.list=[...fresh]; renderRows(); ffToolbar(); return; }
+    const at=Q.list.length; Q.list.push(...fresh); appendRows(fresh,at); };   // later pages slide in under the first
+  try{ tracks=await ffFill(view.cfg,[],12,c=>{ if(_seq!==NAV_SEQ)return false; if(shown)ffDigHint(c); else dig(c); },onPage); }
   catch(e){ if(_seq===NAV_SEQ){ errorBox($('rows'),'Couldn’t dig up free music: '+errMsg(e),openFreeFinds); } return; }
   if(_seq!==NAV_SEQ)return;
-  ffToolbar();
-  Q.list=tracks; renderRows();
+  ffDigHint(null); ffToolbar();
+  if(!shown){ Q.list=tracks; renderRows(); }
   if(!tracks.length&&!view.cfg.exhausted){   // nothing yet, but older releases exist: keep digging
     const cfg=view.cfg, more=async()=>{ if(view.cfg!==cfg)return; loadingBox($('rows'),'Going further back in time…');
       try{ const t=await ffFill(cfg,[],12,c=>view.cfg===cfg?void loadingBox($('rows'),'Going further back in time…'):false); if(view.cfg!==cfg)return;
@@ -4554,7 +4568,7 @@ function rowEl(t,i){
   queueMicrotask(()=>fitTitle(row.querySelector('.tt')));   // heard: kept (badge) or passed (hidden / grayed + 'heard')
   const liked=isLiked(t);
   const album=(t.album&&t.album!==t.title)?` <span class="alb">· ${esc(t.album)}</span>`:'';
-  const ntr=`<span class="ntr" title="Tracks on this release">${t.n_tracks?'· '+esc(ntrLabel(t.n_tracks)):''}</span>`;
+  const ntr=`<span class="ntr" title="Tracks on this release">${t.n_tracks?'· '+esc(ntrLabel(t.n_tracks))+(t.rel_secs?' · '+fmtTime(t.rel_secs):''):''}</span>`;
   // meta line (one template for every list): badges · year · #tags; the reason / why gets its own line
   const meta=[];
   const bdg=badgesHTML(t); if(bdg)meta.push(bdg);

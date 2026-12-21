@@ -1722,3 +1722,20 @@ body:has(> .menu.legend) .infobtn{color:var(--c-accent)}
 
 /* reason line in the playing row: under the badges, left of the tracklist chevron */
 @media (max-width:760px){ .trow.playing .mwhy{grid-column:2/4;grid-row:4;align-self:center} }
+
+/* ---- phone playing row, v3: Like | Not for me on one row; Pause | Supporters;
+   More | Add to playlist; tracklist below. Skim moved to the action-icon row.
+   Price sits right under the cover art, its length centred below it. ---- */
+@media (max-width:760px){
+  .trow.playing .acts>.lk{grid-column:3;grid-row:1}
+  .trow.playing .acts>.dislk{grid-column:4;grid-row:1}
+  .trow.playing .acts>.rpause{grid-column:3;grid-row:2}
+  .trow.playing .acts>.sup{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;margin:0;grid-column:4;grid-row:2}
+  .trow.playing .acts>.rskim{display:none}
+  .trow.playing .acts>.morebtn{grid-column:3;grid-row:3}
+  .trow.playing .acts>.addpl{grid-column:4;grid-row:3}
+  .trow.playing > .albdrop-btn{grid-column:4;grid-row:4}
+  .trow.playing > .side2{grid-column:1;grid-row:3;align-self:start;align-items:center;justify-content:flex-start;margin-top:2px;width:52px;max-width:52px;gap:0}
+  .trow.playing > .side2 .price{text-align:center}
+  .trow.playing > .side2 .dur{text-align:center;align-self:center}
+}

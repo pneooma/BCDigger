@@ -992,6 +992,9 @@ class Downloader:
                     continue
                 track = _track_ref(rel.get("track"))
                 key = f"{url}#t{track['num'] or _ALNUM(track['title'])}" if track else url
+                want_lq = bool(rel.get("lq"))      # user asked for the 128 kbps preview explicitly
+                if want_lq:
+                    key += "#lq"
                 active = active_by_key.get(key)
                 if active:
                     out.append(active["id"])
@@ -1003,6 +1006,8 @@ class Downloader:
                        "progress": 0, "received": 0, "total": 0, "file": None,
                        "error": None, "note": None, "created": time.time(),
                        "updated": time.time(), "_cancel": False}
+                if want_lq:
+                    job["lq_only"] = True
                 if track:
                     job.update(key=key, track=track, release=job["title"],
                                title=(track["title"] or f"Track {track['num']}")[:300])
@@ -1148,7 +1153,9 @@ class Downloader:
         kind = classify(info)
         self._set(job, kind=kind, _item_id=str(info.get("item_id") or ""))
         self._check_cancel(job)         # canceled while resolving: no email / download
-        if kind == "free":
+        if job.get("lq_only"):          # explicit [LQ]: the 128 kbps preview, whatever the price
+            self._download_lq(job, info, cookie)
+        elif kind == "free":
             self._download_page(job, info["free_page"], cookie)
         elif kind == "owned":
             self._download_owned(job, info, cookie)

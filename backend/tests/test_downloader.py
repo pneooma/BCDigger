@@ -857,3 +857,37 @@ class AccountTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExplicitLQ(unittest.TestCase):
+    """`lq: true` asks for the 128 kbps preview even when the release is free."""
+    setUp = ManagerTests.setUp
+    tearDown = ManagerTests.tearDown
+    mgr = ManagerTests.mgr
+
+    def test_lq_flag_makes_a_separate_lq_only_job(self):
+        from unittest import mock
+        m = self.mgr(http=None)
+        with mock.patch.object(m, "_ensure_worker", create=True), mock.patch.object(D.Downloader, "process", lambda *a, **k: None):
+            url = "https://artist.bandcamp.com/album/dub"
+            full = m.enqueue([{"url": url, "title": "Dub", "track": {"num": 1, "title": "One"}}])
+            lq = m.enqueue([{"url": url, "title": "Dub", "track": {"num": 1, "title": "One"}, "lq": True}])
+        jobs = {j["id"]: j for j in m.jobs()} if hasattr(m, "jobs") else {j["id"]: j for j in m._jobs}
+        self.assertNotEqual(full[0], lq[0])                      # not merged with the full download
+        self.assertTrue(jobs[lq[0]].get("lq_only"))
+        self.assertFalse(jobs[full[0]].get("lq_only"))
+
+    def test_process_routes_lq_only_to_the_preview(self):
+        from unittest import mock
+        m = self.mgr(http=None)
+        job = {"id": "x", "url": "https://artist.bandcamp.com/album/dub", "title": "Dub", "artist": "A",
+               "state": "queued", "lq_only": True, "_cancel": False}
+        info = {"title": "Dub", "artist": "A", "tracks": [], "free_page": "https://x"}
+        m.http = mock.Mock(); m.http.get_text.return_value = ""
+        with mock.patch.object(D, "parse_release", return_value=info), \
+             mock.patch.object(D, "classify", return_value="free"), \
+             mock.patch.object(m, "_download_lq") as lq, mock.patch.object(m, "_download_page") as page, \
+             mock.patch.object(m, "_set", lambda j, **kw: j.update(kw)), mock.patch.object(m, "_check_cancel", lambda j: None):
+            m.process(job)
+        lq.assert_called_once()
+        page.assert_not_called()

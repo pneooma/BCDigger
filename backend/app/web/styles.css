@@ -1739,3 +1739,10 @@ body:has(> .menu.legend) .infobtn{color:var(--c-accent)}
   .trow.playing > .side2 .price{text-align:center}
   .trow.playing > .side2 .dur{text-align:center;align-self:center}
 }
+
+/* like card: "also" actions — download HQ / LQ, add to cart */
+.cp-also{display:flex;gap:8px;padding:8px 12px 2px;border-top:1px solid var(--c-border)}
+.cp-also .cp-act{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;border-radius:var(--r-pill);
+  background:var(--c-surface-2,#1a202b);border:1px solid var(--c-border);color:var(--c-text);font-size:13px;font-weight:600;cursor:pointer}
+.cp-also .cp-act .ic{width:16px;height:16px}
+.cp-also .cp-act.done{border-color:var(--accent);color:var(--accent)}

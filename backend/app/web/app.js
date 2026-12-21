@@ -3324,6 +3324,9 @@ function folFillRel(cfg,k){
   const old=sec.querySelector(':scope > .trow'), hadDrop=!!(old&&old._drop&&!old._drop.classList.contains('auto'));
   if(old&&old._drop)closeRelDrop(old,true);
   const row=rowEl(t,k); row.classList.add('folrow');
+  // the release's price (one cached check per release, once its page URL is known)
+  if(t.releaseUrl){ const put=info=>{ const pc=t._row&&t._row.querySelector('.price'); if(pc&&info&&('free' in info)&&!pc.textContent){ pc.textContent=priceLabel(info); pc.classList.toggle('free',!!info.free); } };
+    const P=PRICES[t.releaseUrl]; if(P&&'n_tracks' in P)queueMicrotask(()=>put(P)); else priceOf(t.releaseUrl).then(put); }
   const m=row.querySelector(':scope > .ti > .meta');
   const lead=(fresh?'<span class="fnew hot" title="New since you last looked">New</span>':isNew?'<span class="fnew" title="Out in the last 30 days">New</span>':'')
     +(folDateShort(it)?`<span class="rdate" title="Released ${esc(folDate(it))}">${esc(folDateShort(it))}</span>`:'')
@@ -4902,6 +4905,16 @@ function likeChooser(anchor,t){
   const list=el('div','cp-list'); list.setAttribute('role','group'); list.setAttribute('aria-label','Playlists'); m.appendChild(list);
   const nw=el('div','cp-new'); nw.innerHTML=`<input type="text" maxlength="80" placeholder="New playlist…" aria-label="New playlist name">`; m.appendChild(nw);
   const inp=nw.querySelector('input');
+  // also, right here: download it (full quality or a 128 kbps [LQ] copy) or put it in a cart
+  const also=el('div','cp-also'); also.setAttribute('role','group'); also.setAttribute('aria-label','Also');
+  const P=PRICES[t.releaseUrl]||t.price_info, paid=!!(P&&P.free===false&&!P.nyp);
+  [['download','HQ',paid?'Download — this release is paid, so it saves an [LQ] preview':'Download this track in your format (free / name your price)',()=>download({...t,_one:true})],
+   ['download','LQ','Download a 128 kbps [LQ] copy of this track',()=>download({...t,_one:true,lq:true})],
+   ['cart','Cart','Add this track to a cart',b=>cartTap({get:()=>t,whole:false,exact:true},b)]].forEach(([ic,l,tip,fn])=>{
+    const b=el('button','cp-act'); b.type='button'; b.innerHTML=icon(ic)+`<span>${l}</span>`; b.title=tip; b.setAttribute('aria-label',tip);
+    b.onclick=e=>{ e.stopPropagation(); fn(b); b.classList.add('done'); };
+    also.appendChild(b); });
+  m.appendChild(also);
   const foot=el('div','cp-foot'); m.appendChild(foot);
   const done=()=>{ const nn=mode==='wish'?'':inp.value.trim(), pls=[...picked];
     if(mode!=='wish'&&!pls.length&&!nn){ inp.focus(); toast('Pick a playlist (or type a new one)',true); return; }
@@ -5320,7 +5333,7 @@ const dlTrackOf=t=>{ if(!t||t._full||t.n_tracks===1)return null;
   if(t._one&&t.title)return {num:t.track_num||null,title:t.title};
   return null; };
 const relForDl=(t,full)=>{ const r={url:t.url||t.releaseUrl,title:t.album||(t.rel&&t.rel.title)||t.title||'',artist:t.artist||'',art_id:t.art_id||null};
-  const tr=full?null:dlTrackOf(t); if(tr)r.track=tr; return r; };
+  const tr=full?null:dlTrackOf(t); if(tr)r.track=tr; if(t.lq)r.lq=true; return r; };   // lq: the 128 kbps preview, by choice
 async function download(rel){
   if(!rel)return;
   const url=rel.url||rel.releaseUrl; if(!url)return;
@@ -5329,7 +5342,7 @@ async function download(rel){
   // A release already known to be paid needs no setup: the server re-downloads it
   // if you own it, else the UI opens it on Bandcamp.
   const P=PRICES[url]||rel.price_info, knownPaid=!!(P&&P.free===false&&!P.nyp&&+P.price>0&&!rel.free_kind);
-  if(!knownPaid&&!(await ensureDlSetup()))return;
+  if(!knownPaid&&!rel.lq&&!(await ensureDlSetup()))return;   // an [LQ] preview needs no email / format setup
   try{
     const d=await jpost('/api/dl/enqueue',{releases:[relForDl(rel)]});
     if(d&&d.ok===false)throw new Error(d.error);

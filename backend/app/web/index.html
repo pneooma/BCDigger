@@ -79,10 +79,10 @@
       <div class="hero" id="hero">
         <div class="big" id="heroIcon"></div>
         <div class="herotxt"><div class="kicker" id="heroKicker"></div><h1 id="heroTitle">Bandcamp Digger</h1><p id="heroSub">Pick a station or hit Surprise me.</p></div>
-        <div class="heroacts" role="group" aria-label="Page actions"><button type="button" class="play-all" id="playAll" style="display:none">Play all</button><span id="heroActs"></span><button type="button" class="btn heromore" id="heroMore" hidden aria-haspopup="menu" aria-label="More actions" title="More actions"></button></div>
+        <div class="heroacts" role="group" aria-label="Page actions"><button type="button" class="play-all ico" id="playAll" style="display:none" aria-label="Play all" title="Play all" data-tip="Play all">Play all</button><span id="heroActs"></span><button type="button" class="btn heromore" id="heroMore" hidden aria-haspopup="menu" aria-label="More actions" title="More actions"></button></div>
       </div>
-      <!-- one slim chip row: filter switch, listened switch, then the view's own controls (#toolbar) -->
-      <div class="hbar" id="hbar" hidden><button type="button" class="btn fltbtn" id="fltBtn" style="display:none" aria-pressed="false"></button><button type="button" class="btn heardbtn" id="heardBtn" style="display:none" aria-pressed="false"></button><div class="toolbar" id="toolbar" role="group" aria-label="View options"></div></div>
+      <!-- one slim chip row: filter switch, listened switch, the view's own controls (#toolbar), then the ⓘ legend (#hdrInfo) -->
+      <div class="hbar" id="hbar" hidden><button type="button" class="btn fltbtn" id="fltBtn" style="display:none" aria-pressed="false"></button><button type="button" class="btn heardbtn" id="heardBtn" style="display:none" aria-pressed="false"></button><div class="toolbar" id="toolbar" role="group" aria-label="View options"></div><button type="button" class="iconbtn infobtn" id="hdrInfo" hidden aria-label="What do these icons mean?" title="What do these icons mean?"></button></div>
       <div class="chips" id="chips"></div>
       <div class="filters" id="filters">
         <div><label for="fTags">Genres (any of them)</label><input id="fTags" placeholder="ambient, techno"></div>
@@ -125,7 +125,7 @@
       <div class="seek" id="seek" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0:00"><canvas id="wave" aria-hidden="true"></canvas><div class="buf" id="buf" aria-hidden="true"></div><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>
       <span class="tm" id="tDur" aria-hidden="true">0:00</span>
       <span class="buflbl" id="bufLbl" aria-live="polite"></span><button type="button" class="skimbadge" id="skimBadge" title="Skim mode is on — click to turn off (S)"></button>
-      <button type="button" class="iconbtn" id="waveToggle" title="Toggle waveform" aria-label="Waveform" aria-pressed="false"></button></div>
+      <button type="button" class="iconbtn" id="waveToggle" title="Toggle waveform" aria-label="Waveform" aria-pressed="false"></button><button type="button" class="iconbtn infobtn" id="npInfo" aria-label="What do the player icons mean?" title="What do the player icons mean?"></button></div>
   </div>
 </div>
 

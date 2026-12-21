@@ -490,6 +490,15 @@ class VisitsDontReplay(unittest.TestCase):
                      session="v2", seen=seen)
         self.assertEqual({i["url"] for i in v2["results"]}, seen)            # never an empty page
 
+    def test_falls_back_when_budget_is_spent_before_lanes_run_dry(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 10), _page("b", 10), _page("d", 10)],
+                             ("house", "name-your-price"): [_page("c", 10), _page("e", 10)]})
+        v1 = ff.find(pack="house", max_results=10, budget=2, fetch=fake, now=NOW, session="v1")
+        seen = {i["url"] for i in v1["results"]} | set(ff._POOLS[next(iter(ff._POOLS))].items)
+        v2 = ff.find(pack="house", max_results=10, budget=1, fetch=fake, now=NOW,
+                     session="v2", seen=seen)
+        self.assertGreater(v2["count"], 0)                                    # not an empty page
+
 
 class FfSeenStore(unittest.TestCase):
     def setUp(self):

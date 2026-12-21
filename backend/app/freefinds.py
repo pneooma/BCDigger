@@ -588,7 +588,9 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         unseen = [it for it in fresh if it["url"] not in seen] if seen else fresh
         ranked = rank(unseen, now=now, owned=owned, heard=heard, per_label=per_label,
                       jitter=1.0 if surprise else 0.0, limit=want)
-        if seen and len(ranked) < want and pool.exhausted():
+        # Short on unseen releases once this request's scanning is done (lanes dry, or
+        # its budget spent): fill with ones seen before rather than serve an empty page.
+        if seen and len(ranked) < want and (pool.exhausted() or spent >= budget):
             # Out of unseen releases: fall back to ones seen before, least recent last.
             ranked += rank([it for it in fresh if it["url"] in seen], now=now, owned=owned,
                            heard=heard, per_label=per_label, limit=want - len(ranked))

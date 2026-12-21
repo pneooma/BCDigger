@@ -60,19 +60,46 @@ app default). It redefines the same tokens, so components never hard-code a them
   currency, and a primary "Buy on Bandcamp" (`buyCartOnBandcamp`, contract C8).
 - **Page header** (`.hero` + `.hbar` + `#chips`): one slim row (48px icon/art, 40px on phones; title;
   one-line subtitle, tap to expand; action pills on the right). Views still call `setHero` / `heroBtn`;
-  `layoutHeroActs` keeps Play all + the first primary (`.cartbuy` / `.pri`) inline (up to 4 on
-  desktop), and the rest go behind ⋯ (`#heroMore`, a sheet on phones) that forwards taps to the real
-  buttons. A single leftover action stays inline as an icon-only button. Under it, `.hbar` holds Filters ·
-  Listened · the view's `#toolbar` controls. Genre and fan chip groups go on their own line (`#chips`).
+  Play all and every `heroBtn` action are icon-only (`.ico`); only a primary text CTA (`.cartbuy`,
+  e.g. Buy on Bandcamp, or cls `txt`) keeps its words. `layoutHeroActs` fits them in slots (icon = 1,
+  text = 3 on phones / 2 on desktop; phone 4, desktop 8, Play all included) and the rest go behind ⋯
+  (`#heroMore`, a sheet on phones, which shows the labels) that forwards taps to the real buttons.
+  Under it, `.hbar` holds Filters · Listened & kept (both icon-only, count as a corner badge) · the
+  view's `#toolbar` controls · the header ⓘ (`#hdrInfo`). Genre and fan chip groups go on their own line (`#chips`).
   On phones both lines are single-line scrollers with edge fades (`.fl` / `.fr`). Genre chips are
   multi-select everywhere: tap toggles one, "All" clears, and a release matches if it has any picked genre.
+- **Icon-only controls + ⓘ legends**: a control whose meaning an icon carries is icon-only. The words
+  are never dropped, they move: `aria-label` (full label, plus state where useful), `title` (desktop
+  hover, may add detail), `data-tip` (short name) and `data-state` (current state, e.g. "Hidden — 1 on",
+  "Hiding listened & kept releases (10 hidden)"). Mark a converted button `.ico` (needed when its text
+  stays in the DOM at font-size 0, as hero buttons do); an `.iconbtn` with no visible text (a count
+  badge is fine) counts too (`isIcoOnly`).
+  - Every group of icons gets one ⓘ (`infoBtn(title, groupsFn)` / `bindInfo(el, …)`, class `.infobtn`):
+    it toggles a legend (`.menu.legend`: popover on desktop, bottom sheet on phones) that lists each
+    *visible* icon-only control of the group with its icon, `data-tip` (else aria-label) and state;
+    tapping an entry closes the legend and clicks the real control. Current legends: header
+    (`#hdrInfo`: page actions + chip row + top bar; at the end of `.hbar`, or of `.heroacts` when the
+    chip row is empty), player (`#npInfo`: end of the seek row on desktop, top-right of the full-screen
+    player), Following header (`.fh-acts`), supporter crate bar (`.fanbar`). Release actions keep their
+    own ⓘ, which shows a caption under each icon (`act-labels`).
+  - Touch: a long-press (450 ms, < 10px movement) on any icon-only button shows `.lptip` with its
+    label (+ state) instead of acting; the release's click and the context menu are swallowed. Cart
+    buttons (hold = cart picker) and `[data-nolp]` opt out. Desktop keeps native `title` tooltips.
+  - Sizes: hbar icons 30px (phone 34), hero icons 34px (phone 36), Following icons 32px (phone 38);
+    on coarse pointers invisible `::before` hit areas grow them toward 44px without overlapping.
+    Active = accent-soft fill + accent line, as for chips, in both themes.
+  - Keep text where an icon would be ambiguous: genre / tag / fan / folder chips, cart and playlist
+    names, seed selector (All · Likes · Playlist), segmented tabs with counts (Curated / Mass uploads,
+    Passed / Kept / All, Collection / Wishlist…), For You's "Stay in my genre" / "Hide DJ mixes & VA" /
+    "Free genres", primary CTAs (Buy on Bandcamp, Follow, Build set, Sign in), the search panel's
+    "Filters" pill (same glyph as the chip row's filter switch), sidebar nav, menus and section headers.
 - **States**: `stateBox(box, html, retry, icon)` renders the empty and error states, each
   with an icon disc. `loadingBox` renders skeleton rows in the main list and a spinner
   elsewhere. Every failed fetch offers a Retry.
 - **Generated covers**: `phURL(seed)` builds an SVG data URL with a gradient and
   initials. The hues and angle come from an FNV-1a hash of "release + artist". Any
   `<img data-ph="…">` that fails to load swaps to its generated cover.
-- **Narrow windows** (≤ 1100px / ≤ 980px): button labels collapse to icons, the
+- **Narrow windows** (≤ 1100px / ≤ 980px): remaining button labels collapse to icons, the
   sidebar and now-playing block get narrower, and row actions float over the row.
 
 ## Icons

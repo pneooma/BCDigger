@@ -990,7 +990,7 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
     height:calc(var(--mini-h) + var(--sab));padding:8px calc(var(--sar) + 10px) var(--sab) calc(var(--sal) + 10px);border-top:1px solid var(--c-border);z-index:30;touch-action:manipulation}
   .player .ptop,.player .np,.player .pcenter,.player .pbtns,.player .pright,.player .pbar{display:contents}
   .player #bShuffle,.player #bPrev,.player #bRepeat,.player #npTracks,.player #npSup,.player #npCopy,.player #npBuy,.player #npDl,.player #muteBtn,.player #vol,
-  .player #npDislike,.player #tCur,.player #tDur,.player #bufLbl,.player #skimBadge,.player #waveToggle,.player #npClose,.player .npprice,.player #npAlbum,.player #npShare,.player #npDlRel{display:none}
+  .player #npDislike,.player #tCur,.player #tDur,.player #bufLbl,.player #skimBadge,.player #waveToggle,.player #npClose,.player .npprice,.player #npAlbum,.player #npShare,.player #npDlRel,.player #npInfo{display:none}
   .player #npArt{grid-area:art;width:44px;height:44px;border-radius:var(--r-sm)}
   .player .np .m{grid-area:m;min-width:0}
   .player .np .t{font-size:14px}
@@ -1015,7 +1015,9 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
     animation:npUp var(--dur-3) var(--ease-out) both}
   @keyframes npUp{from{transform:translateY(5%);opacity:0}}   /* the cover's own flight is a JS FLIP */
   .player.full #npClose,.player.full #bShuffle,.player.full #bPrev,.player.full #bRepeat,.player.full #npTracks,.player.full #npSup,.player.full #npCopy,.player.full #npBuy,.player.full #npDl,
-  .player.full #npDislike,.player.full #tCur,.player.full #tDur,.player.full #bufLbl,.player.full #waveToggle,.player.full .npprice,.player.full #npShare,.player.full #npDlRel{display:inline-flex}
+  .player.full #npDislike,.player.full #tCur,.player.full #tDur,.player.full #bufLbl,.player.full #waveToggle,.player.full .npprice,.player.full #npShare,.player.full #npDlRel,.player.full #npInfo{display:inline-flex}
+  .player.full #npInfo{grid-area:close;justify-self:end;align-items:center;justify-content:center;width:44px;height:44px;margin-right:-8px;color:var(--c-text-2)}
+  .player.full #npInfo .ic{width:22px;height:22px}
   .player.full #npCopy{display:none}
   .player.full #npAlbum{display:block}
   .player.full #skimBadge.show{display:inline-block}
@@ -1049,15 +1051,14 @@ html.is-android{--sat:0px;--sab:0px;--sal:0px;--sar:0px}
   .player.full #bPrev .ic,.player.full #bNext .ic{width:26px;height:26px}
   .player.full #bShuffle .ic,.player.full #bRepeat .ic{width:22px;height:22px}
   .player.full #npDislike{grid-area:dis}.player.full #npLike{grid-area:like}.player.full #npSup{grid-area:sup}.player.full #npTracks{grid-area:tracks}.player.full #npCopy{grid-area:copy}.player.full #npShare{grid-area:share}.player.full #waveToggle{grid-area:wtog}
-  .player.full #npDislike,.player.full #npLike,.player.full #npSup,.player.full #npTracks,.player.full #npCopy,.player.full #npShare,.player.full #waveToggle{flex-direction:column;align-items:center;justify-content:center;gap:2px;height:60px;width:100%;padding:6px 0;font-size:10.5px;color:var(--c-text-2)}
+  .player.full #npDislike,.player.full #npLike,.player.full #npSup,.player.full #npTracks,.player.full #npCopy,.player.full #npShare,.player.full #waveToggle{flex-direction:column;align-items:center;justify-content:center;gap:2px;height:52px;width:100%;padding:6px 0;font-size:10.5px;color:var(--c-text-2)}
   .player.full #npDislike .ic,.player.full #npLike .ic,.player.full #npSup .ic,.player.full #npTracks .ic,.player.full #npCopy .ic,.player.full #npShare .ic,.player.full #waveToggle .ic{width:23px;height:23px}
-  .player.full #npDislike::after,.player.full #npLike::after,.player.full #npSup::after,.player.full #npTracks::after,.player.full #npCopy::after,.player.full #npShare::after{content:attr(data-lbl);font-size:10.5px;line-height:1}
-  .player.full #waveToggle::after{content:"Waveform";font-size:10.5px;line-height:1}
+  /* (icon-only: the captions moved to the ⓘ legend #npInfo and the long-press tip) */
   .player.full #npLike.on{color:var(--c-pink)}
   .player.full #npLike.on .ic{fill:var(--c-pink);stroke:var(--c-pink)}
   .player.full #npBuy,.player.full #npDl,.player.full #npDlRel{align-items:center;justify-content:center;min-height:50px;font-size:15px;font-weight:700;border-radius:var(--r-pill);margin-top:6px}
   .player.full #npBuy{grid-area:buy;margin-right:3px}.player.full #npDl{grid-area:dl;margin:6px 3px 0;background:var(--c-accent-soft)}.player.full #npDlRel{grid-area:dlr;margin:6px 0 0 3px;background:var(--c-accent-soft)}
-  .player.full #npBuy .lbl,.player.full #npDl .lbl,.player.full #npDlRel .lbl{display:inline;margin-left:6px}
+  .player.full #npBuy .ic,.player.full #npDl .ic,.player.full #npDlRel .ic{width:22px;height:22px}
   .nphint{position:absolute;left:50%;top:26%;transform:translate(-50%,-50%) scale(.8);z-index:5;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 18px;border-radius:18px;background:rgba(0,0,0,.6);color:#fff;font-weight:700;font-size:14px;opacity:0;pointer-events:none;transition:opacity .12s,transform .12s}
   .nphint .ic{width:34px;height:34px}
   .nphint.on{opacity:1;transform:translate(-50%,-50%) scale(1)}
@@ -1558,3 +1559,87 @@ html[data-navdir=back]::view-transition-new(main){animation-name:vtInBack}
   .hero h1{white-space:normal}
   .hero p{font-size:var(--fs-xs);line-height:1.35}
 }
+
+/* ============================== icon-only controls + ⓘ legends ==============================
+   Controls whose meaning an icon carries are icon-only (.ico, or an .iconbtn with no text):
+   the words live in aria-label + title (desktop hover), a long-press tip (.lptip, touch) and
+   the ⓘ legend of their group (.infobtn → .menu.legend; a bottom sheet on phones). */
+/* header chip row: Filters + Listened & kept are square icons; the count is a corner badge */
+.hbar .fltbtn,.hbar .heardbtn{width:30px;padding:0;justify-content:center;gap:0;position:relative}
+.hbar .fltbtn .ic,.hbar .heardbtn .ic{width:16px;height:16px}
+.hbar .fltbtn .fltn,.hbar .heardbtn .fltn{position:absolute;top:-3px;right:-5px;margin:0;min-width:15px;height:15px;padding:0 4px;line-height:15px;font-size:9.5px;border-radius:8px;text-align:center;box-shadow:0 0 0 2px var(--c-bg);pointer-events:none}
+.hbar .tchip.ico{width:30px;padding:0;justify-content:center}
+.hbar .tchip.ico .ic{width:15px;height:15px}
+.seg button.ico{padding:0 10px}
+.seg button.ico .ic{width:15px;height:15px}
+/* hero actions (Play all + heroBtn icons) */
+.heroacts .btn.ico,.heroacts .play-all.ico{width:34px;padding:0;justify-content:center;font-size:0;gap:0}
+.heroacts .btn.ico .ic,.heroacts .play-all.ico .ic{width:17px;height:17px}
+.heroacts .play-all.ico .ic{margin-left:2px}   /* optical centre of the triangle */
+.heroacts .btn.ico.on{background:var(--c-accent-soft);border-color:var(--c-accent-line)}
+/* Following header, supporter crate bar */
+.fh-acts .btn.ico,.fh-acts .play-all.ico{width:32px;height:32px;padding:0;justify-content:center;font-size:0}
+.fh-acts .btn.ico .ic,.fh-acts .play-all.ico .ic{width:16px;height:16px}
+.fh-acts .play-all.ico .ic{margin-left:2px}
+.fanbar .btn.ico{width:30px;height:30px;padding:0;justify-content:center}
+.fanbar .btn.ico .ic{width:15px;height:15px}
+/* player: Buy / Track / Release are icons everywhere (labels: ⓘ, long-press, title) */
+.pright .dl .lbl,.pright .buy .lbl{display:none}
+.pright .dl,.pright .buy{padding:6px 9px}
+/* topbar: theme + downloads pills are icon-only (Search "Filters" keeps its word: the
+   chip row's filter switch uses the same sliders glyph) */
+.topbar #themeBtn .lbl,.topbar #dlBtn .lbl{display:none}
+.topbar #themeBtn,.topbar #dlBtn{padding:6px 8px}
+/* the ⓘ button */
+.infobtn{display:inline-flex;align-items:center;justify-content:center;flex:none;color:var(--c-text-3);border-radius:var(--r-pill)}
+.infobtn[hidden]{display:none}
+.infobtn:hover{color:var(--c-text)}
+.hbar .infobtn,.heroacts .infobtn,.fh-acts .infobtn,.fanbar .infobtn{width:30px;height:30px;padding:0}
+.infobtn .ic{width:17px;height:17px}
+body:has(> .menu.legend) .infobtn{color:var(--c-accent)}
+/* the legend */
+.menu.legend:not(.sheet){min-width:250px;max-width:min(340px,calc(100vw - 16px));max-height:min(70vh,460px)!important}
+.legend .legend-h{padding:6px 12px 4px;font-size:var(--fs-sm);font-weight:700;color:var(--c-text)}
+.legend .lg-it{display:flex;align-items:center;gap:10px;white-space:normal;text-align:left}
+.legend .lg-ic{flex:none;width:28px;height:28px;border-radius:var(--r-pill);display:inline-flex;align-items:center;justify-content:center;background:var(--c-surface-3);color:var(--c-text-2)}
+.legend .lg-ic .ic{width:15px;height:15px;margin:0;vertical-align:0}
+.legend .lg-it.on .lg-ic{background:var(--c-accent-soft);color:var(--c-accent)}
+.legend .lg-ic.acc{background:var(--c-accent);color:var(--c-on-accent)}
+.legend .lg-t{display:flex;flex-direction:column;min-width:0;line-height:1.25}
+.legend .lg-t b{font-weight:600}
+.legend .lg-t small{color:var(--c-text-3);font-size:var(--fs-xs)}
+.legend .lg-it:hover .lg-t small{color:inherit;opacity:.8}
+.legend .lg-it:disabled{opacity:.5}
+.legend-empty{padding:8px 12px;color:var(--c-text-3);font-size:var(--fs-sm)}
+/* long-press tip (touch: phones have no hover) */
+.lptip{position:fixed;left:0;top:0;z-index:200;max-width:min(280px,calc(100vw - 16px));padding:7px 11px;border-radius:var(--r-md);background:var(--c-text);color:var(--c-bg);
+  font-size:var(--fs-sm);font-weight:650;line-height:1.3;box-shadow:var(--e-3);pointer-events:none;opacity:0;visibility:hidden;transform:translateY(3px) scale(.96);
+  transition:opacity var(--dur-1) var(--ease-out),transform var(--dur-1) var(--ease-out),visibility 0s linear var(--dur-1)}
+.lptip small{display:block;font-weight:500;opacity:.75;font-size:var(--fs-xs)}
+.lptip.on{opacity:1;visibility:visible;transform:none;transition-delay:0s}
+@media (max-width:760px){
+  .hbar .fltbtn,.hbar .heardbtn,.hbar .tchip.ico,.hbar .infobtn{width:34px}
+  .hbar .infobtn{height:34px}
+  .heroacts .btn.ico,.heroacts .play-all.ico,.heroacts .infobtn{width:36px}
+  .heroacts .infobtn{height:36px}
+  .fh-acts .btn.ico,.fh-acts .play-all.ico,.fh-acts .infobtn{width:38px;height:38px}
+  .fanbar .btn.ico,.fanbar .infobtn{width:34px;height:34px;padding:0;flex:none}
+  .legend .lg-ic{width:34px;height:34px}
+  .legend .lg-ic .ic{width:18px;height:18px}
+  .legend .legend-h{padding:2px 14px 6px;font-size:var(--fs-md)}
+}
+/* 44px touch targets: invisible hit areas (taps on the pseudo-element go to the button) */
+@media (pointer:coarse){
+  .hbar .btn,.hbar .infobtn,.heroacts .btn,.heroacts .play-all,.heroacts .infobtn,.fh-acts .ico,.fh-acts .infobtn,.fanbar .ico,.fanbar .infobtn{position:relative}
+  .hbar .btn::before,.hbar .infobtn::before,.fanbar .ico::before,.fanbar .infobtn::before{content:"";position:absolute;inset:-5px -3px}   /* 34px, 6px apart */
+  .heroacts .btn::before,.heroacts .play-all::before,.heroacts .infobtn::before{content:"";position:absolute;inset:-4px -3px}             /* 36px, 6px apart */
+  .fh-acts .ico::before,.fh-acts .infobtn::before{content:"";position:absolute;inset:-3px}                                           /* 38px, 6px apart */
+}
+@media (prefers-reduced-motion:reduce){ .lptip{transition:none} }
+/* a small secondary glyph on an icon (player "download release" = download + disc) */
+#npDlRel{position:relative}
+#npDlRel .icsub{position:absolute;right:3px;bottom:2px;display:inline-flex;border-radius:50%;background:var(--c-player);line-height:0;padding:1px}
+#npDlRel .icsub .ic{width:10px!important;height:10px!important}
+.player.full #npDlRel .icsub{position:static;margin-left:-6px;align-self:flex-end;margin-bottom:12px;background:transparent}
+.player.full #npDlRel .icsub .ic{width:13px!important;height:13px!important}
+

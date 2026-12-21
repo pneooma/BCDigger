@@ -1743,16 +1743,18 @@ const FILT_AREAS='#toolbar > *, #chips > *, #filters.show, .fol-ctl, .fol-folder
 const filtKey=()=>PHONE.matches?'filtersHidden_m':'filtersHidden_d';
 function filtersHidden(){ let v=null; try{ v=localStorage.getItem(filtKey()); }catch{} return v==null?PHONE.matches:v==='1'; }
 function applyFilters(){ document.documentElement.classList.toggle('filters-hidden',filtersHidden()); syncFiltBtn(); }
-function toggleFilters(){ const h=!filtersHidden(); try{ localStorage.setItem(filtKey(),h?'1':'0'); }catch{} applyFilters(); toast(h?'Filters hidden — tap Filters to show them':'Filters shown'); }
+function toggleFilters(){ const h=!filtersHidden(); try{ localStorage.setItem(filtKey(),h?'1':'0'); }catch{} applyFilters(); toast(h?'Filters hidden — tap the sliders icon to show them':'Filters shown'); }
 function syncFiltBtn(){
   const b=$('fltBtn'); if(!b)return;
   const has=!!document.querySelector(FILT_AREAS); b.style.display=has?'':'none'; if(!has)return;
   const h=filtersHidden();
   // how many filters are switched on (so a hidden filter never silently narrows the list)
   let n=0; document.querySelectorAll('#toolbar .tchip.on, #chips .tchip.on, .fol-ctl .tchip.on, .fol-folders .tchip.on').forEach(x=>{ if(!/^all\b/i.test((x.textContent||'').trim()))n++; });
-  const title=(h?'Show':'Hide')+' filters (F)';
-  setIfChanged(b,icon('sliders')+(h?' Filters'+(n?`<i class="fltn">${n}</i>`:''):' Hide filters'),
-    {'aria-pressed':!h,title,'aria-label':title+(h&&n?` — ${n} on`:'')});
+  // icon-only: the count rides on the icon as a badge; the words live in the title,
+  // the aria-label, the long-press tip and the header's ⓘ legend (data-tip / data-state)
+  const state=(h?'Hidden':'Shown')+(n?` — ${n} on`:''), title=(h?'Show':'Hide')+' filters (F)'+(n?` — ${n} on`:'');
+  setIfChanged(b,icon('sliders')+(h&&n?`<i class="fltn">${n}</i>`:''),
+    {'aria-pressed':!h,title,'aria-label':title,'data-tip':'Filters (F)','data-state':state});
   if(b.classList.contains('on')!==!h)b.classList.toggle('on',!h);
 }
 // "Listened" switch next to Play all on every discovery list: hides (or shows, grayed)
@@ -1777,10 +1779,10 @@ function syncHeardBtn(){
   b.style.display=show?'':'none'; if(!show)return;
   const hidden=document.querySelectorAll('#rows .trow.gone:not(.playing)').length+(view.type==='myfeed'?(MYFEED._hidden||0):0);
   const shown=document.querySelectorAll('#rows .trow.played:not(.gone)').length;
-  const what=HIDE_HEARD&&HIDE_KEPT?'Listened & kept hidden':HIDE_HEARD?'Listened hidden':HIDE_KEPT?'Kept hidden':'Hide…';
-  const on=HIDE_HEARD||HIDE_KEPT, title='Choose what to hide from this list: listened (no action) and/or kept (liked, saved, downloaded…)';
-  setIfChanged(b,icon(on?'eyeOff':'eye')+' '+what+(hidden?`<i class="fltn">${hidden}</i>`:''),
-    {title,'aria-pressed':on,'aria-label':title+(hidden?` — ${hidden} hidden`:'')});
+  const what=HIDE_HEARD&&HIDE_KEPT?'Hiding listened & kept releases':HIDE_HEARD?'Hiding listened releases':HIDE_KEPT?'Hiding kept releases':'Showing listened & kept releases';
+  const on=HIDE_HEARD||HIDE_KEPT, state=what+(hidden?` (${hidden} hidden)`:''), title=state+' — tap to choose what to hide';
+  setIfChanged(b,icon(on?'eyeOff':'eye')+(hidden?`<i class="fltn">${hidden}</i>`:''),
+    {title,'aria-pressed':on,'aria-label':'Listened & kept: '+state,'data-tip':'Listened & kept','data-state':state});
   if(b.classList.contains('on')!==on)b.classList.toggle('on',on);
 }
 // Set a button's markup / attributes only when they differ: rewriting them
@@ -1794,6 +1796,10 @@ function watchFilters(){
   const b=$('fltBtn'); if(b)b.onclick=toggleFilters;
   const kick=()=>{ if(_filtRaf)return; _filtRaf=requestAnimationFrame(()=>{ _filtRaf=0; syncFiltBtn(); syncHeardBtn(); syncHbar(); hsSyncAll(); }); };
   const hb=$('heardBtn'); if(hb)hb.onclick=e=>{ e.stopPropagation(); heardMenu(e.currentTarget); };
+  const hi=$('hdrInfo'); if(hi)bindInfo(hi,'Icons on this page',()=>[
+    ['Page actions',[$('playAll'),...document.querySelectorAll('#heroActs > button'),$('heroMore')]],
+    ['List controls',[$('fltBtn'),$('heardBtn'),...document.querySelectorAll('#toolbar button')]],
+    ['Top bar',document.querySelectorAll('.topbar button')]]);
   // The list (#rows) changes every frame during row animations, waveform paints and
   // chunked rendering; syncing the header on each of those forced a full layout per
   // frame (measured ~170 ms per reject on the phone). List-only changes just settle
@@ -1803,7 +1809,7 @@ function watchFilters(){
   const mo=new MutationObserver(ms=>{
     let list=false;
     for(const m of ms){ const t=m.target.nodeType===1?m.target:m.target.parentElement; if(!t)continue;
-      if(t.closest('#fltBtn, #heardBtn'))continue;            // our own button updates: never re-trigger
+      if(t.closest('#fltBtn, #heardBtn, #hdrInfo'))continue;            // our own button updates: never re-trigger
       if(t.id==='rows'||t.closest('#rows')){ list=true; continue; }
       kick(); return; }
     if(list)slowKick();
@@ -1827,22 +1833,23 @@ function watchFilters(){
   applyFilters(); layoutHeroActs();
 }
 /* ---------- page header: compact action layout ----------
-   One slim row: art/icon · title + one-line subtitle · primary action(s) · ⋯ overflow.
-   Views keep calling heroBtn(); the buttons stay in #heroActs (handlers and references keep
-   working) and the ones that don't fit get .ovf (hidden) and are reached from ⋯, which
-   forwards the tap to the real button. Budget: phone = Play all, else the first
-   primary (.cartbuy/.pri) or first action, with labels; desktop = up to 4 in all. When
-   only one action would overflow it stays inline as an icon-only button instead. */
+   One slim row: art/icon · title + one-line subtitle · Play all · action icons · ⋯ overflow.
+   Views keep calling heroBtn(); its buttons are icon-only (.ico: the label stays in the DOM
+   at font-size 0, and becomes aria-label / title / long-press tip / ⓘ legend entry). Only
+   a primary text CTA (.cartbuy) keeps its words. Buttons that don't fit get .ovf (hidden)
+   and are reached from ⋯, which forwards the tap to the real button (labels shown there).
+   Budget in slots (an icon = 1, a text button = 3 on phones / 2 on desktop): phone 4,
+   desktop 8, Play all included; when something overflows, ⋯ takes one slot. */
 function layoutHeroActs(){
   const ha=$('heroActs'), hm=$('heroMore'), pa=$('playAll'); if(!ha||!hm)return;
-  const btns=[...ha.children].filter(b=>b.tagName==='BUTTON');
-  btns.forEach(b=>{ b.classList.remove('ovf','icononly'); if(b._hmLbl){ b.removeAttribute('aria-label'); b._hmLbl=false; } });
+  const btns=[...ha.children].filter(b=>b.tagName==='BUTTON'), phone=PHONE.matches;
+  btns.forEach(b=>{ b.classList.remove('ovf','icononly'); if(b.classList.contains('ico'))icoLabel(b); });
   const play=pa&&pa.style.display!=='none';
-  const budget=Math.max(0,(PHONE.matches?1:4)-(play?1:0));
+  const cap=(phone?4:8)-(play?1:0), cost=b=>b.classList.contains('ico')?1:(phone?3:2);
   const pri=btns.filter(b=>b.classList.contains('cartbuy')||b.classList.contains('pri'));
   const order=[...pri,...btns.filter(b=>!pri.includes(b))];
-  const inline=new Set(order.slice(0,budget)); let over=order.filter(b=>!inline.has(b));
-  if(over.length===1){ const b=over[0]; b.classList.add('icononly'); if(!b.getAttribute('aria-label')){ b.setAttribute('aria-label',(b.textContent||'').trim()); b._hmLbl=true; } if(!b.title)b.title=(b.textContent||'').trim(); over=[]; }
+  const over=[];
+  if(order.reduce((n,b)=>n+cost(b),0)>cap){ let room=cap-1; order.forEach(b=>{ if(!over.length&&cost(b)<=room)room-=cost(b); else over.push(b); }); }
   over.forEach(b=>b.classList.add('ovf'));
   hm.hidden=!over.length;
 }
@@ -1858,11 +1865,85 @@ function heroMoreMenu(anchor){
   if(!phone){ const r=anchor.getBoundingClientRect(); m.style.top=Math.round(r.bottom+6)+'px'; m.style.left=Math.round(Math.max(8,Math.min(r.right-m.offsetWidth,window.innerWidth-m.offsetWidth-8)))+'px'; }
 }
 // The chip row hides itself when it has nothing to show (no filters, no listened switch).
+// The header's ⓘ (#hdrInfo) sits at the end of this row; when the row is empty it moves
+// to the end of the hero actions instead (if those have icons), else it hides.
 function syncHbar(){
   const h=$('hbar'); if(!h)return;
   const vis=id=>{ const x=$(id); return !!x&&x.style.display!=='none'; };
-  h.hidden=!vis('fltBtn')&&!vis('heardBtn')&&!(($('toolbar')||{}).children||[]).length;
+  const has=vis('fltBtn')||vis('heardBtn')||!!(($('toolbar')||{}).children||[]).length;
+  const inf=$('hdrInfo'), ha=document.querySelector('.heroacts');
+  if(inf){
+    const heroIco=!!ha&&([...ha.querySelectorAll('#heroActs > .ico:not(.ovf)')].length>0||vis('playAll'));
+    const host=has?h:heroIco?ha:null;
+    if(host&&(inf.parentElement!==host||host.lastElementChild!==inf))host.appendChild(inf);
+    if(inf.hidden!==!host)inf.hidden=!host;
+  }
+  if(h.hidden!==!has)h.hidden=!has;
 }
+/* ---------- icon-only controls: labels on demand ----------
+   Icon-only buttons carry their words in aria-label + title (desktop hover). On touch,
+   a long-press (~450 ms) shows a small tip with the label instead of acting, and every
+   group of icons has an ⓘ (infoBtn / bindInfo) that opens a legend: each visible icon
+   with its label and current state (data-tip / data-state); tapping an entry acts. */
+function icoLabel(b){ const t=(b.textContent||'').trim().replace(/\s+/g,' '); if(!t)return; if(!b.getAttribute('aria-label'))b.setAttribute('aria-label',t); if(!b.title)b.title=t; }
+function icoText(b){ return (b.dataset.tip||b.getAttribute('aria-label')||b.title||b.textContent||'').trim().replace(/\s+/g,' '); }
+function isIcoOnly(b){ if(!b||b.tagName!=='BUTTON'||b.classList.contains('infobtn'))return false; if(b.classList.contains('ico'))return true;
+  return !!b.querySelector('svg.ic')&&!/[^\d\s]/.test(b.innerText||''); }   // an icon, at most a count badge
+function isShown(b){ return !!b&&!b.hidden&&b.getClientRects().length>0&&getComputedStyle(b).visibility!=='hidden'; }
+// groups: [[heading, [buttons…]], …] — only the visible icon-only ones are listed
+function icoLegend(anchor,title,groups){
+  closeMenu(); const phone=PHONE.matches, m=el('div','menu legend'+(phone?' sheet':'')); _menu=m; m._legend=anchor;
+  m.setAttribute('role','dialog'); m.setAttribute('aria-label',title);
+  const h=el('div','legend-h'); h.textContent=title; m.appendChild(h);
+  const seen=new Set(); let n=0;
+  const live=groups.map(([hd,list])=>[hd,[...list].filter(b=>b&&!seen.has(b)&&b!==anchor&&isIcoOnly(b)&&isShown(b)&&(seen.add(b),true))]).filter(g=>g[1].length);
+  live.forEach(([hd,items])=>{
+    if(hd&&live.length>1){ const s=el('div','menuhdr'); s.textContent=hd; m.appendChild(s); }
+    items.forEach(b=>{ const on=b.classList.contains('on')||b.getAttribute('aria-pressed')==='true';
+      const it=el('button','lg-it'+(on?' on':'')); it.type='button'; it.disabled=!!b.disabled;
+      const ic=b.querySelector('svg.ic'), st=b.dataset.state||(on?'On':b.classList.contains('ico')&&b.hasAttribute('aria-pressed')?'Off':'');
+      it.innerHTML=`<span class="lg-ic${b.classList.contains('play-all')?' acc':''}">${ic?ic.outerHTML:''}</span><span class="lg-t"><b>${esc(icoText(b))}</b>${st?`<small>${esc(st)}</small>`:''}</span>`;
+      it.onclick=e=>{ e.stopPropagation(); closeMenu(); b.click(); }; m.appendChild(it); n++; }); });
+  if(!n){ const e=el('div','legend-empty'); e.textContent='Nothing here right now.'; m.appendChild(e); }
+  document.body.appendChild(m);
+  if(!phone){ const r=anchor.getBoundingClientRect(), H=m.offsetHeight, W=m.offsetWidth;
+    m.style.top=Math.round(r.bottom+6+H>window.innerHeight-8?Math.max(8,r.top-H-6):r.bottom+6)+'px';
+    m.style.left=Math.round(Math.max(8,Math.min(r.right-W,window.innerWidth-W-8)))+'px'; }
+  return m;
+}
+function bindInfo(b,title,groupsFn){
+  b.classList.add('infobtn'); if(!b.innerHTML)b.innerHTML=icon('info');
+  const t=b.getAttribute('aria-label')||'What do these icons mean?'; b.setAttribute('aria-label',t); if(!b.title)b.title=t; b.setAttribute('aria-haspopup','dialog');
+  let was=false;
+  b.addEventListener('pointerdown',()=>{ was=!!(_menu&&_menu._legend===b); });
+  b.onclick=e=>{ e.stopPropagation(); if(was||(_menu&&_menu._legend===b)){ was=false; closeMenu(); return; } icoLegend(b,title,groupsFn()); };
+  return b;
+}
+function infoBtn(title,groupsFn,cls){ const b=el('button','iconbtn'+(cls?' '+cls:'')); b.type='button'; return bindInfo(b,title,groupsFn); }
+(function longPressTips(){
+  let tm=0, tgt=null, x0=0, y0=0, shownFor=null, eatUntil=0, hideT=0, tip=null;
+  const skip=b=>!!b._cartO||b.hasAttribute('data-nolp')||!!b.closest('.menu');
+  const hide=()=>{ clearTimeout(hideT); if(tip)tip.classList.remove('on'); };
+  const show=b=>{ const t=icoText(b); if(!t||!b.isConnected)return;
+    if(!tip){ tip=el('div','lptip'); tip.setAttribute('role','tooltip'); document.body.appendChild(tip); }
+    const st=b.dataset.state; tip.innerHTML=esc(t)+(st?`<small>${esc(st)}</small>`:'');
+    tip.style.left='0px'; tip.style.top='0px'; tip.classList.add('on');
+    const r=b.getBoundingClientRect(), W=tip.offsetWidth, H=tip.offsetHeight;
+    const top=r.top-H-10>=8?r.top-H-10:r.bottom+10;
+    tip.style.left=Math.round(Math.max(8,Math.min(r.left+r.width/2-W/2,window.innerWidth-W-8)))+'px'; tip.style.top=Math.round(top)+'px';
+    shownFor=b; try{ haptic(); }catch{} };
+  const cancel=()=>{ clearTimeout(tm); tgt=null; };
+  document.addEventListener('pointerdown',e=>{ hide(); if(e.pointerType==='mouse')return;
+    const b=e.target.closest&&e.target.closest('button'); if(!b||skip(b)||!isIcoOnly(b))return;
+    tgt=b; x0=e.clientX; y0=e.clientY; shownFor=null; clearTimeout(tm); tm=setTimeout(()=>{ if(tgt===b)show(b); },450); },{capture:true,passive:true});
+  document.addEventListener('pointermove',e=>{ if(tgt&&Math.hypot(e.clientX-x0,e.clientY-y0)>10)cancel(); },{capture:true,passive:true});
+  document.addEventListener('pointerup',()=>{ cancel(); if(shownFor){ eatUntil=Date.now()+450; shownFor=null; clearTimeout(hideT); hideT=setTimeout(hide,1600); } },{capture:true,passive:true});
+  document.addEventListener('pointercancel',()=>{ cancel(); if(shownFor){ shownFor=null; clearTimeout(hideT); hideT=setTimeout(hide,1600); } },true);
+  document.addEventListener('scroll',()=>{ cancel(); hide(); },{capture:true,passive:true});
+  // the long-press showed the tip: the release must not also press the button
+  window.addEventListener('click',e=>{ if(eatUntil&&Date.now()<eatUntil){ eatUntil=0; e.preventDefault(); e.stopImmediatePropagation(); } },true);
+  document.addEventListener('contextmenu',e=>{ if(tgt||shownFor){ e.preventDefault(); } },true);
+})();
 const HS_SEL='.hbar, .chips > .tchips, .chips > .ffpacks, #genPick';
 function hsSync(x){ const max=x.scrollWidth-x.clientWidth; x.classList.toggle('fl',max>1&&x.scrollLeft>2); x.classList.toggle('fr',max>1&&x.scrollLeft<max-2); }
 function hsSyncAll(){ document.querySelectorAll(HS_SEL).forEach(hsSync); }
@@ -1885,7 +1966,10 @@ function setHero(iconName,title,sub,art,opts){
   $('toolbar').innerHTML=''; $('heroActs').innerHTML='';
 }
 // Small helpers for hero action buttons and the toolbar.
-function heroBtn(html,fn,cls){ const b=el('button','btn'+(cls?' '+cls:'')); b.innerHTML=html; b.onclick=fn; $('heroActs').appendChild(b); return b; }
+// Hero actions are icon-only (.ico) except a primary text CTA (cls 'cartbuy' or 'txt').
+function heroBtn(html,fn,cls){ const b=el('button','btn'+(cls?' '+cls:'')); b.type='button'; b.innerHTML=html; b.onclick=fn;
+  if(!/\b(cartbuy|txt)\b/.test(cls||''))b.classList.add('ico');
+  $('heroActs').appendChild(b); if(b.classList.contains('ico'))icoLabel(b); return b; }
 function activeNav(id){document.querySelectorAll('.navitem').forEach(n=>{ const on=n.id===id||n.dataset.k===id; n.classList.toggle('active',on); if(on)n.setAttribute('aria-current','page'); else n.removeAttribute('aria-current'); });}
 
 const HIST=[];
@@ -2041,13 +2125,16 @@ function ffToolbar(){
   r1.appendChild(seg);
   // sort
   const so=el('div','seg'); so.setAttribute('role','group'); so.setAttribute('aria-label','Sort');
-  FF_SLICES.forEach(([k,l])=>{ const b=el('button'); b.type='button'; b.textContent=l; const on=!FF.surprise&&FF.slice===k;
+  const SLICE_IC={top:'star',new:'clock',rand:'shuffle'};
+  FF_SLICES.forEach(([k,l])=>{ const b=el('button','ico'); b.type='button'; const on=!FF.surprise&&FF.slice===k;
+    b.innerHTML=icon(SLICE_IC[k]||'sliders'); b.setAttribute('aria-label','Sort: '+l); b.title='Sort: '+l; b.dataset.tip='Sort: '+l; b.dataset.state=on?'Current sort':'Tap to sort this way';
     b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on));
     b.onclick=()=>{ FF.slice=k; FF.surprise=false; lsSet('ff_slice',k); openFreeFinds(); }; so.appendChild(b); });
   r1.appendChild(so);
-  const mk=(html,on,title,fn)=>{ const b=el('button','tchip'+(on?' on':'')); b.type='button'; b.innerHTML=html; b.title=title; b.setAttribute('aria-pressed',String(!!on)); b.onclick=fn; r1.appendChild(b); return b; };
-  mk(icon('dice')+'Surprise me',FF.surprise,'A fresh random pool from shuffled genre lanes',()=>{ FF.surprise=true; openFreeFinds(); });
-  mk(icon('radio')+'Deep scan',FF.deep,'Also scan plain genre tags (no free co-tag) to catch name-your-price releases nobody tagged as free. Slower.',
+  // icon-only chips: the name is the aria-label / tip / ⓘ legend entry, the title adds the detail
+  const mk=(ic,lbl,on,title,fn)=>{ const b=el('button','tchip ico'+(on?' on':'')); b.type='button'; b.innerHTML=icon(ic); b.title=lbl+' — '+title; b.setAttribute('aria-label',lbl); b.dataset.tip=lbl; b.setAttribute('aria-pressed',String(!!on)); b.onclick=fn; r1.appendChild(b); return b; };
+  mk('dice','Surprise me',FF.surprise,'a fresh random pool from shuffled genre lanes',()=>{ FF.surprise=true; openFreeFinds(); });
+  mk('radio','Deep scan',FF.deep,'also scan plain genre tags (no free co-tag) to catch name-your-price releases nobody tagged as free. Slower.',
     ()=>{ FF.deep=!FF.deep; lsSet('ff_deep',FF.deep?'1':'0'); openFreeFinds(); });
   r1.insertAdjacentHTML('beforeend',ffStatsHTML(d));
   bar.appendChild(r1);
@@ -2096,7 +2183,10 @@ async function openFreeFinds(keepVisit){
   Q.list=tracks; renderRows();
   if(!tracks.length){
     const mass=FF.bucket==='mass_upload';
-    stateBox($('rows'),mass?'No suspected mass uploads in this pool.':`No free releases turned up for <b>${esc(ffPackLabel())}</b> yet.${FF.deep?'':' Try <b>Deep scan</b> or another pack.'}`,mass?null:openFreeFinds,mass?'layers':'gift');
+    const heardAll=!mass&&FF.last&&(FF.last.pool_size||0)>0;   // the pool has releases — you've heard them all
+    stateBox($('rows'),mass?'No suspected mass uploads in this pool.'
+      :heardAll?`You’ve heard everything free in <b>${esc(ffPackLabel())}</b> for now.${FF.deep?' Try another pack.':' Try <b>Deep scan</b> or another pack.'}`
+      :`No free releases turned up for <b>${esc(ffPackLabel())}</b> yet.${FF.deep?'':' Try <b>Deep scan</b> or another pack.'}`,mass?null:openFreeFinds,mass?'layers':'gift');
   }
 }
 async function runSearch(){
@@ -2723,7 +2813,7 @@ function renderMyFeedRows(){
   const tabs=el('div','seg');
   [['new','New releases'],['picks',`Fans you follow bought (${(d.fan_picks||[]).length})`]].forEach(([k,l])=>{ const b=el('button'); b.textContent=l; b.classList.toggle('on',MYFEED.tab===k); b.onclick=()=>{MYFEED.tab=k;MYFEED.tags=[];renderMyFeedRows();}; tabs.appendChild(b); });
   tb.appendChild(tabs); $('chips').innerHTML='';
-  const hh=el('button','tchip'+(HIDE_HEARD?' on':'')); hh.textContent='Hide listened'; hh.setAttribute('aria-pressed',String(HIDE_HEARD)); hh.onclick=()=>setHideHeard(!HIDE_HEARD); tb.appendChild(hh);
+  // (no separate "Hide listened" chip: the header's listened & kept icon is the same setting)
   let list=(MYFEED.tab==='picks'?d.fan_picks:d.tracks)||[];
   if(MYFEED.tab==='new'&&(d.tags||[]).length){
     // genres are multi-select: tap toggles one, "All genres" clears; a release shows if it has ANY picked genre
@@ -3015,9 +3105,11 @@ function folHead(f,cfg){
       <div class="fh-acts"></div></div>`;
   const acts=h.querySelector('.fh-acts');
   const b=(html,cls,fn,title)=>{ const x=el('button',cls); x.type='button'; x.innerHTML=html; if(title)x.title=title; x.onclick=fn; acts.appendChild(x); return x; };
+  // icon-only action (label → aria-label / tip / ⓘ legend; title keeps the detail)
+  const bi=(ic,lbl,cls,fn,title)=>{ const x=b(icon(ic),cls+' ico',fn,title||lbl); x.setAttribute('aria-label',lbl); x.dataset.tip=lbl; return x; };
   if(cfg){
-    b(icon('play')+' Play latest','play-all',()=>folPlayRelease(cfg,0),'Play from the newest release');
-    const sk=b(icon('next')+' Skim','btn skimbtn'+(SKIM.on?' on':''),()=>{ toggleSkim(); },'Skim: play a slice of every track, then move on (S)');
+    bi('play','Play latest','play-all',()=>folPlayRelease(cfg,0),'Play from the newest release');
+    const sk=bi('next','Skim','btn skimbtn'+(SKIM.on?' on':''),()=>{ toggleSkim(); },'Skim: play a slice of every track, then move on (S)');
     sk.setAttribute('aria-pressed',String(SKIM.on));
     const lenSel=el('select','skimlen'); lenSel.title='Skim slice length'; [15,30,45,60].forEach(s=>{ const o=document.createElement('option'); o.value=s; o.textContent=s+' s'; o.selected=SKIM.len===s; lenSel.appendChild(o); });
     lenSel.onchange=()=>{ SKIM.len=+lenSel.value; saveSkim(); }; acts.appendChild(lenSel);
@@ -3027,9 +3119,11 @@ function folHead(f,cfg){
   }
   if(f.artistUrl)b(icon('external'),'iconbtn',()=>openExt(f.artistUrl),'Open on Bandcamp');
   if(f.artistUrl)b(icon('share'),'iconbtn',()=>shareArtist(f.artist,f.artistUrl),'Share this '+(f.is_label||/label|records|rec\b|music\b/i.test(f.artist||'')?'label':'artist / label'));
-  if(f.band_id)b(icon('folder')+' Folders','btn',e=>folderMenu(e.currentTarget,f),'Put this artist/label in folders');
-  if(f.notFollowed){ b(icon('plus')+' Follow','btn',async()=>{ try{ const d=await jpost('/api/bc_follow',{action:'follow',band_id:f.band_id,artistUrl:f.artistUrl||''}); if(!d||d.ok===false)throw new Error((d&&d.error)||'not acknowledged'); toast('Following '+f.artist); FOL.data=null; MYFEED.data=null; openFollowing(true); }catch(e){ failToast('Couldn’t follow',e); } },'Follow on Bandcamp'); return h; }
-  b(icon('x')+' Unfollow','btn unfollowbtn',()=>unfollow(f),f.source==='local'?'Stop following '+(f.artist||'')+' in the app':'Unfollow '+(f.artist||'')+' on Bandcamp');
+  if(f.band_id)bi('folder','Folders','btn',e=>folderMenu(e.currentTarget,f),'Put this artist/label in folders');
+  const info=()=>acts.appendChild(infoBtn('Artist actions',()=>[['',acts.querySelectorAll('button')]]));
+  if(f.notFollowed){ b(icon('plus')+' Follow','btn',async()=>{ try{ const d=await jpost('/api/bc_follow',{action:'follow',band_id:f.band_id,artistUrl:f.artistUrl||''}); if(!d||d.ok===false)throw new Error((d&&d.error)||'not acknowledged'); toast('Following '+f.artist); FOL.data=null; MYFEED.data=null; openFollowing(true); }catch(e){ failToast('Couldn’t follow',e); } },'Follow on Bandcamp'); info(); return h; }
+  bi('x','Unfollow','btn unfollowbtn',()=>unfollow(f),f.source==='local'?'Stop following '+(f.artist||'')+' in the app':'Unfollow '+(f.artist||'')+' on Bandcamp');
+  info();
   return h;
 }
 const folAge=it=>{ const t=Date.parse(it.release_date||''); return isNaN(t)?1e9:(Date.now()-t)/86400000; };
@@ -3696,10 +3790,11 @@ async function toggleFanCrate(f,fr,kind,keep){
   const bar=el('div','fanbar');
   const seg=el('div','seg'); [['collection','Collection'],['wishlist','Wishlist']].forEach(([k,l])=>{ const b=el('button'); b.type='button'; b.textContent=l; b.classList.toggle('on',k===kind); b.onclick=e=>{ e.stopPropagation(); if(k!==kind)toggleFanCrate(f,fr,k,true); }; seg.appendChild(b); });
   bar.appendChild(seg);
-  const mk=(html,tip,fn)=>{ const b=el('button','btn'); b.type='button'; b.innerHTML=html; b.title=tip; b.onclick=e=>{ e.stopPropagation(); fn(); }; bar.appendChild(b); return b; };
-  const playBtn=mk(icon('play')+' Play','Play this crate from the top',()=>{ if(Q.list.length)play(Q.list.findIndex(t=>!isPassed(t))>=0?Q.list.findIndex(t=>!isPassed(t)):0); });
-  mk(icon('users')+' Open crate','Open this fan’s crate as its own page',()=>navTo(()=>openFan(f,kind)));
-  if(f.url)mk(icon('external'),'Their Bandcamp profile',()=>openExt(f.url));
+  const mk=(html,tip,fn,lbl)=>{ const b=el('button','btn'+(lbl?' ico':'')); b.type='button'; b.innerHTML=html; b.title=tip; if(lbl){ b.setAttribute('aria-label',lbl); b.dataset.tip=lbl; } b.onclick=e=>{ e.stopPropagation(); fn(); }; bar.appendChild(b); return b; };
+  const playBtn=mk(icon('play'),'Play this crate from the top',()=>{ if(Q.list.length)play(Q.list.findIndex(t=>!isPassed(t))>=0?Q.list.findIndex(t=>!isPassed(t)):0);  },'Play crate');
+  mk(icon('users'),'Open this fan’s crate as its own page',()=>navTo(()=>openFan(f,kind)),'Open crate');
+  if(f.url)mk(icon('external'),'Their Bandcamp profile',()=>openExt(f.url),'Bandcamp profile');
+  bar.appendChild(infoBtn('Crate actions',()=>[['',bar.querySelectorAll('button')]]));
   body.appendChild(bar);
   const rows=el('div','fanrows'); body.appendChild(rows);
   loadingBox(rows,'Opening the crate…');
@@ -4892,7 +4987,7 @@ $('themeBtn').onclick=()=>applyTheme(!document.body.classList.contains('bw'));
 function applyIcons(){
   $('bPrev').innerHTML=icon('prev');$('bNext').innerHTML=icon('next');$('bPlay').innerHTML=icon('play'); $('bPlay').dataset.st='0'; document.documentElement.classList.add('is-paused');
   $('bShuffle').innerHTML=icon('shuffle');$('bRepeat').innerHTML=icon('repeat');
-  $('npDl').innerHTML=icon('download')+'<span class="lbl">Track</span>'; $('npDlRel').innerHTML=icon('disc')+'<span class="lbl">Release</span>';
+  $('npDl').innerHTML=icon('download')+'<span class="lbl">Track</span>'; $('npDlRel').innerHTML=icon('download')+'<span class="icsub">'+icon('disc')+'</span><span class="lbl">Release</span>';   // download + small disc: whole release (plain disc = Tracks)
   $('npBuy').innerHTML=icon('cart')+'<span class="lbl">Buy</span>';
   $('npLike').innerHTML=icon('heart');
   $('npDislike').innerHTML=icon('heartOff');
@@ -4917,11 +5012,16 @@ function applyIcons(){
   $('sideBtn').innerHTML=icon(PHONE.matches?'menu':'sidebar'); $('sideBtn').onclick=()=>toggleSidebar();
   $('moreBtn').innerHTML=icon('ellipsis'); $('moreBtn').onclick=e=>openMoreMenu(e.currentTarget); $('npClose').innerHTML=icon('chevron');
   { const L={npDislike:'Not for me',npLike:'Like',npSup:'Supporters',npTracks:'Tracks',npCopy:'Copy name',npShare:'Share'}; for(const k in L)$(k).dataset.lbl=L[k]; }
+  // player icons: short names for the long-press tip and the ⓘ legend (titles keep the detail)
+  { const T={npDislike:'Not for me — hide artist & skip',npLike:'Like',npSup:'Supporters',npTracks:'All tracks on this release',npCopy:'Copy release name',npShare:'Share this track',
+      npBuy:'Cart / buy',npDl:'Download this track',npDlRel:'Download the whole release',waveToggle:'Waveform',muteBtn:'Mute',bShuffle:'Shuffle',bRepeat:'Repeat queue',bPrev:'Previous track',bNext:'Next track',npClose:'Close player'};
+    for(const k in T)if($(k))$(k).dataset.tip=T[k]; }
+  if($('npInfo'))bindInfo($('npInfo'),'Player icons',()=>[['Player',document.querySelectorAll('.player button')]]);
   toggleSidebar((()=>{try{return localStorage.getItem('sideHidden')==='1';}catch{return false;}})(),true);
   $('helpBtn').innerHTML=icon('keyboard'); $('helpBtn').classList.add('icon');
   $('dlBtn').innerHTML=icon('download')+'<span class="lbl">Downloads</span><span class="dlbadge" id="dlN" style="display:none"></span>';
   $('filtToggle').insertAdjacentHTML('afterbegin',icon('sliders'));
-  $('playAll').innerHTML=icon('play')+' Play all';
+  $('playAll').innerHTML=icon('play')+'<span class="lbl">Play all</span>';   // icon-only (.ico); the label is for ⋯ / a11y
   $('newPlBtn').innerHTML=icon('plus');
   $('navCreateStation').innerHTML=icon('plus')+' New station';
 }

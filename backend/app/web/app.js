@@ -687,12 +687,12 @@ async function npPrice(t){
   const np=$('npPrice'); if(!np)return;
   const url=t&&t.releaseUrl;
   if(!url){ np.textContent=''; return; }
-  if(PRICES[url]){ np.textContent=priceLabel(PRICES[url]); return; }
+  if(PRICES[url]){ np.textContent=''; setPriceEl(np,PRICES[url]); return; }
   np.textContent='';
   let s; try{ s=await jget('/api/free_check?url='+encodeURIComponent(url)); }catch{ s=null; }
   const info=(s&&s.ok)?{free:s.free,nyp:s.nyp,price:s.price,currency:s.currency}:{};
   PRICES[url]=info; capObj(PRICES,4000);
-  if(curTrack()===t)np.textContent=priceLabel(info);
+  if(curTrack()===t){ np.textContent=''; setPriceEl(np,info); }
 }
 // Highlight the displayed row whose stream matches the playing track (by stream, not index).
 // When browsing away from the playing context, no row matches — that's expected.
@@ -1246,7 +1246,7 @@ function refreshAlbumDropMarks(panel){
     li.classList.toggle('on',on); const n=li.querySelector('.n'); if(n)n.innerHTML=on?EQ_HTML:String(i+1);
     li.title=on?'Now playing':'Play from this track to the end of the release, then continue the list'; });
 }
-const skeyOf=u=>String(u||'').split('?')[0];   // stream URLs carry per-request tokens
+const skeyOf=u=>streamKey(u);   // a track's identity: its track id (stream URLs carry per-request tokens, and stream_redirect URLs differ only in the query)
 const normT=x=>String(x||'').toLowerCase().replace(/\s+/g,' ').trim();
 function sameTrk(a,b){ if(!a||!b)return false;
   if(a.stream&&b.stream&&skeyOf(a.stream)===skeyOf(b.stream))return true;
@@ -1692,6 +1692,14 @@ function badgesHTML(t){
   return b.join('');
 }
 // Price-column pill for free finds: plain free download vs name-your-price.
+// A row's price cell: free / name-your-price as the same compact badge Free Finds uses
+// (the long "name your price" text broke the row layout), paid as the amount.
+function setPriceEl(pc,info){
+  if(!pc||!info)return;
+  const z=info.price===0||info.price==null;
+  if(info.free&&z)pc.innerHTML=freeKindHTML(info.nyp?'nyp':'free'); else pc.textContent=priceLabel(info);
+  pc.classList.toggle('free',!!info.free);
+}
 const freeKindHTML=k=>k==='nyp'?`<span class="pbadge nyp" title="Name your price — $0 or more">${icon('coins')}NYP</span>`
   :`<span class="pbadge" title="${k==='free_download'?'Free download':'Free ($0)'}">${icon('gift')}Free</span>`;
 // The persisted shape of a track (playlists / liked / tags): keep ids so supporters, wishlist sync and recommendations keep working.
@@ -2448,7 +2456,7 @@ async function doTextSearch(q){
   byKind.b.forEach(r=>frag.push(()=>linkRow(r)));
   // A price can land before its (streamed) row exists: whichever comes second applies it.
   const applyPrice=pr=>{ const info=pr.info, row=pr.row; if(!info||!row)return;
-    const pc=row.querySelector('.price'); if(pc&&!pc.textContent){ pc.textContent=priceLabel(info); pc.classList.toggle('free',!!info.free); }
+    const pc=row.querySelector('.price'); if(pc&&!pc.textContent){ setPriceEl(pc,info); }
     if(filtering){ row.style.display=info.free===true?'':'none'; if(info.free===true)pr.h.style.display=''; } };   // free-only: hide anything not confirmed free
   [[tr,'Tracks','music'],[al,'Albums','disc']].forEach(([L,label,ic])=>{
     if(!L.length)return;
@@ -3325,7 +3333,7 @@ function folFillRel(cfg,k){
   if(old&&old._drop)closeRelDrop(old,true);
   const row=rowEl(t,k); row.classList.add('folrow');
   // the release's price (one cached check per release, once its page URL is known)
-  if(t.releaseUrl){ const put=info=>{ const pc=t._row&&t._row.querySelector('.price'); if(pc&&info&&('free' in info)&&!pc.textContent){ pc.textContent=priceLabel(info); pc.classList.toggle('free',!!info.free); } };
+  if(t.releaseUrl){ const put=info=>{ const pc=t._row&&t._row.querySelector('.price'); if(pc&&info&&('free' in info)&&!pc.textContent){ setPriceEl(pc,info); } };
     const P=PRICES[t.releaseUrl]; if(P&&'n_tracks' in P)queueMicrotask(()=>put(P)); else priceOf(t.releaseUrl).then(put); }
   const m=row.querySelector(':scope > .ti > .meta');
   const lead=(fresh?'<span class="fnew hot" title="New since you last looked">New</span>':isNew?'<span class="fnew" title="Out in the last 30 days">New</span>':'')
@@ -3360,7 +3368,7 @@ function folFillRel(cfg,k){
   else if(hadDrop&&r.state==='ok')openRelDrop(row,t,false);
   // price chip + any tags / year the tralbum data lacked: one cached release-page check
   if(r.state==='ok'&&t.releaseUrl)priceOf(t.releaseUrl).then(info=>{ if(t._row!==row||!info)return;
-    const pc=row.querySelector('.price'); if(pc&&!pc.textContent&&!t.free_kind){ pc.textContent=priceLabel(info); pc.classList.toggle('free',!!info.free); }
+    const pc=row.querySelector('.price'); if(pc&&!pc.textContent&&!t.free_kind){ setPriceEl(pc,info); }
     fillTrackCount(t,info.n_tracks); fillRelInfo(t,info); });
 }
 async function folLoadRel(cfg,k){
@@ -4633,7 +4641,7 @@ function rowEl(t,i){
   let pinfo=PRICES[t.releaseUrl]||t.price_info;
   if(pinfo&&t.releaseUrl&&PRICES[t.releaseUrl]!==pinfo){ PRICES[t.releaseUrl]=pinfo; capObj(PRICES,4000); }
   if(pc&&t.free_kind){ pc.innerHTML=freeKindHTML(t.free_kind); }
-  else if(pc&&pinfo){ pc.textContent=priceLabel(pinfo); pc.classList.toggle('free',!!pinfo.free); }
+  else if(pc&&pinfo){ setPriceEl(pc,pinfo); }
   return row;
 }
 // Hide a release everywhere (and teach the recommender) — shared by rows + player.
@@ -4704,7 +4712,7 @@ async function enrichPrices(){
     if(P&&P.n_tracks)fillTrackCount(t,P.n_tracks);
     if(P)fillRelInfo(t,P);   // tags / year from a check already made (no new request for them)
     if(pc.textContent&&(t.n_tracks||(P&&'n_tracks' in P)))return;   // price + count known (or count unknowable)
-    if(P&&'n_tracks' in P){ pc.textContent=priceLabel(P); return; }
+    if(P&&'n_tracks' in P){ setPriceEl(pc,P); return; }
     todo.push(t);
   });
   if(!todo.length)return;
@@ -4713,7 +4721,7 @@ async function enrichPrices(){
   await mapLimit([...byUrl.keys()],4,async url=>{
     const info=await priceOf(url);
     byUrl.get(url).forEach(t=>{ fillTrackCount(t,info.n_tracks); fillRelInfo(t,info);
-      const pc=t._row&&t._row.querySelector('.price'); if(pc&&!pc.textContent){ pc.textContent=priceLabel(info); pc.classList.toggle('free',!!info.free); } });
+      const pc=t._row&&t._row.querySelector('.price'); if(pc&&!pc.textContent){ setPriceEl(pc,info); } });
   });
 }
 const PRICE_INFLIGHT=new Map();

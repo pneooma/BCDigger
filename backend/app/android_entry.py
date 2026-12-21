@@ -21,19 +21,24 @@ import server  # noqa: E402
 import account as _account  # noqa: E402
 
 _httpd = None
+# Kotlin may call start() from more than one thread (service onCreate + an
+# activity retry); without the lock both could bind a server and resume the
+# download queue twice.
+_START_LOCK = threading.Lock()
 
 
 def start(port: int = 8777) -> int:
     """Start the backend on 127.0.0.1 (daemon thread) and return the bound port.
     server.start_server also restores the saved session cookie, opens the tag
-    DB and resumes unfinished downloads."""
+    DB and resumes unfinished downloads. Idempotent and thread-safe."""
     global _httpd
-    if _httpd is not None:
-        return server._SERVER_PORT
-    httpd, bound = server.start_server(port)
-    _httpd = httpd
-    threading.Thread(target=httpd.serve_forever, name="bcd-http", daemon=True).start()
-    return bound
+    with _START_LOCK:
+        if _httpd is not None:
+            return _httpd.server_address[1]
+        httpd, bound = server.start_server(port)
+        _httpd = httpd
+        threading.Thread(target=httpd.serve_forever, name="bcd-http", daemon=True).start()
+        return bound
 
 
 def _cookie_map(cookie_header: str) -> dict:

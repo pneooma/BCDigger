@@ -14,19 +14,19 @@ Standard library only.
 """
 from __future__ import annotations
 
-import argparse
+import gzip
 import hashlib
 import json
 import os
-import random
 import re
+import unicodedata
 import socket
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
-import webbrowser
+from collections import OrderedDict
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
@@ -41,6 +41,7 @@ for p in (ROOT, HERE):
 
 import platform_hooks  # noqa: E402 — OS-specific calls (macOS defaults / Android overrides)
 import bandcamp_bot as bot  # noqa: E402
+import bccart  # noqa: E402 — C8: buy an in-app cart on Bandcamp
 try:
     import account  # noqa: E402 — persisted login session (cookie/identity)
 except Exception:  # noqa: BLE001 — degrade gracefully if not yet present
@@ -164,6 +165,18 @@ def _qstr(q: dict, name: str, default: str = "", maxlen: int = MAX_TEXT_LEN) -> 
     return ((v[0] if v else default) or "").strip()[:maxlen]
 
 
+def _bstr(v) -> str:
+    """A JSON body field as a stripped string; non-strings (numbers, lists,
+    objects sent by a buggy/hostile client) become "" instead of crashing
+    `.strip()` with a 500."""
+    return v.strip() if isinstance(v, str) else ""
+
+
+def _bdict(v) -> dict:
+    """A JSON body field as a dict ({} for anything else)."""
+    return v if isinstance(v, dict) else {}
+
+
 def _qint(q: dict, name: str, default: int, lo: int, hi: int) -> int:
     """Query param `name` as an int clamped to [lo, hi]; default on garbage."""
     try:
@@ -207,6 +220,24 @@ BROWSER = Session()   # name kept: native.py sets BROWSER.cookie_header
 DL = (downloader.Downloader(load_config, lambda k, v: _persist(k, v),
                             lambda: BROWSER.cookie_header or None)
       if downloader is not None else None)
+def _load_carts(cfg: dict) -> list:
+    """The in-app carts (contract C7): [{id, name, items, created}], never empty.
+    Migrates the old single "cart" list into the cart {"id": "default", "name": "Cart"}."""
+    out, seen = [], set()
+    for c in cfg.get("carts") or []:
+        if not isinstance(c, dict) or not c.get("id") or str(c["id"]) in seen:
+            continue
+        seen.add(str(c["id"]))
+        out.append({"id": str(c["id"]), "name": str(c.get("name") or "Cart")[:80],
+                    "items": [it for it in (c.get("items") or []) if isinstance(it, dict)],
+                    "created": int(c.get("created") or 0)})
+    if not out:
+        out = [{"id": "default", "name": "Cart",
+                "items": [it for it in (cfg.get("cart") or []) if isinstance(it, dict)],
+                "created": int(time.time())}]
+    return out
+
+
 _cfg = load_config()
 STATE = {
     "exclusions": _norm_excl(_cfg.get("exclusions")),  # releases or artists, never shown
@@ -215,9 +246,10 @@ STATE = {
     "stations": _cfg.get("stations") or [],   # user-defined filter stations
     "follows": _cfg.get("follows") or [],     # followed artists (auto-added on download)
     "folders": _cfg.get("follow_folders") or [],
-    "cart": _cfg.get("cart") or [],
-    "fav_fans": _cfg.get("fav_fans") or [],  # favourite supporters (fan feed)          # releases / tracks to buy (in-app cart)  # user folders of followed artists/labels
+    "carts": _load_carts(_cfg),   # in-app carts of releases / tracks to buy (C7)
+    "fav_fans": _cfg.get("fav_fans") or [],  # favourite supporters (fan feed)
 }
+STATE["cart"] = STATE["carts"][0]["items"]   # legacy alias: the first cart's items (read-only mirror)
 
 
 def _norm_name(s: str) -> str:
@@ -271,7 +303,13 @@ def _follow_key(f: dict) -> str:
     return ((f.get("artistUrl") or f.get("artist") or "")).strip().lower()
 
 
-_LOCAL_FILES: dict = {}     # id -> absolute path of a downloaded file (served by /api/local_file)
+# id -> absolute path of a downloaded file (served by /api/local_file). One
+# entry per distinct file looked up, so it is an LRU capped at _LOCAL_FILES_MAX
+# (~200 B/entry). The cap is generous on purpose: the UI caches ids for the
+# session, so an evicted id would 404 (falling back to nothing) until reload.
+_LOCAL_FILES: "OrderedDict[str, str]" = OrderedDict()
+_LOCAL_FILES_MAX = 4096
+_LOCAL_FILES_LOCK = threading.Lock()
 _FANFEED_CACHE: dict = {}   # fan-id list -> (ts, response)
 
 
@@ -289,8 +327,25 @@ _FEED_TTL = 6 * 3600
 # Keys (variant ids) currently being rebuilt by a background pre-warm thread,
 # so we never start two builds for the same key at once.
 _FEED_BUILDING: set = set()
-# Short-lived caches for the discovery views (key -> {"ts", "data"}).
+# Short-lived caches for the discovery views (key -> {"ts", "ttl", "data"}).
+# Keys include per-URL entries (free_check, release lookups), so the dict is
+# pruned of expired entries and capped to stay bounded in a long session.
 _CACHE: dict = {}
+_CACHE_MAX = 2000
+_FEED_CACHE_MAX = 24
+_CACHE_LOCK = threading.Lock()
+
+
+def _prune_cache(cache: dict, cap: int, default_ttl: float) -> None:
+    """Drop expired entries, then the oldest ones beyond `cap`. Entries are
+    {"ts", "data"[, "ttl"]}. Caller holds _CACHE_LOCK."""
+    now = time.time()
+    for k in [k for k, v in cache.items()
+              if now - v.get("ts", 0) >= v.get("ttl", default_ttl)]:
+        cache.pop(k, None)
+    if len(cache) > cap:
+        for k in sorted(cache, key=lambda k: cache[k].get("ts", 0))[:len(cache) - cap]:
+            cache.pop(k, None)
 
 
 def _cached(key: str, ttl: float, build, refresh: bool = False):
@@ -301,8 +356,88 @@ def _cached(key: str, ttl: float, build, refresh: bool = False):
         return {**hit["data"], "cached": True}
     data = build()
     if isinstance(data, dict) and data.get("ok"):
-        _CACHE[key] = {"ts": time.time(), "data": data}
+        with _CACHE_LOCK:
+            _CACHE[key] = {"ts": time.time(), "ttl": ttl, "data": data}
+            if len(_CACHE) > _CACHE_MAX:
+                _prune_cache(_CACHE, _CACHE_MAX, 86400)
     return data
+
+
+_PREWARM_MAX = 2
+
+
+def _engagement():
+    """(engagement aggregate or None, already-played release urls) from the
+    store; (None, []) when it is unavailable."""
+    if not store:
+        return None, []
+    try:
+        eng = store.engagement()
+    except Exception as e:  # noqa: BLE001 — personalization is optional
+        _log(f"engagement: {e}")
+        return None, []
+    return eng, (eng or {}).get("played") or []
+
+
+def _feed_cache_put(key: str, data: dict) -> None:
+    """Store a smart-feed build. The key embeds strong_n / exclusion count, so
+    every like/download mints a new key; prune so stale variants (each a large
+    payload) don't pile up for the 6h TTL."""
+    with _CACHE_LOCK:
+        _FEED_CACHE[key] = {"ts": time.time(), "data": data}
+        _prune_cache(_FEED_CACHE, _FEED_CACHE_MAX, _FEED_TTL)
+
+
+def _smartfeed_key(fan_id, exclude, free_only, genre_key, strong_n, n_excl,
+                   focus_raw, seed_mode="all", playlist_id="", digest="") -> str:
+    """Cache key of one smart-feed variant. The seed params (C5) — mode,
+    playlist id and a fingerprint of the seed set (so a new like / playlist
+    track mints a new key) — are appended after the legacy fields."""
+    return (f"{fan_id}:{int(exclude)}:{int(free_only)}:{genre_key}"
+            f":{strong_n}:{n_excl}:{focus_raw}:{seed_mode}:{playlist_id}:{digest}")
+
+
+def _budget_starved(data: dict) -> bool:
+    """A build that came back EMPTY because the 15 s budget cut its fetches
+    (slow network) must not be cached for 6 h — the next open should retry."""
+    st = data.get("stats") if isinstance(data, dict) else None
+    return bool(isinstance(st, dict) and st.get("budget_hit")
+                and not data.get("tracks"))
+
+
+_EMPTY_REASONS = {
+    "likes": "You haven’t liked anything yet — tap ♥ on a few tracks, then come back.",
+    "playlist": "This playlist is empty — add a few tracks to it first.",
+    "playlist_missing": "That playlist no longer exists.",
+}
+
+
+def _smartfeed_seeds(q: dict):
+    """(seed_mode, playlist_id, taste seeds, liked urls, empty_reason|None,
+    error|None) for a /api/smartfeed query. Unknown seed values fall back to
+    "all"; seed=playlist without a playlist id is a client error."""
+    mode = (_qstr(q, "seed", "all", 16) or "all").lower()
+    if mode not in feed.SEED_MODES:
+        mode = "all"
+    pid = _qstr(q, "playlist", "", 64).strip() if mode == "playlist" else ""
+    # Snapshot under the state lock: /api/playlists mutates `items` lists in
+    # place (add_track / remove_track) from other request threads.
+    with _STATE_LOCK:
+        likes = list(STATE.get("collection") or [])
+        playlists = list(STATE.get("playlists") or [])
+        liked = [c.get("url") for c in likes if isinstance(c, dict) and c.get("url")]
+        pl = next((p for p in playlists if isinstance(p, dict)
+                   and str(p.get("id")) == pid), None) if mode == "playlist" else None
+        taste = feed.taste_seeds(likes, playlists, mode=mode, playlist_id=pid) \
+            if (mode != "playlist" or pl is not None) else []
+    if mode == "playlist":
+        if not pid:
+            return mode, pid, [], liked, None, "missing playlist"
+        if pl is None:
+            return mode, pid, [], liked, _EMPTY_REASONS["playlist_missing"], None
+    if mode != "all" and not taste:
+        return mode, pid, [], liked, _EMPTY_REASONS[mode], None
+    return mode, pid, taste, liked, None, None
 
 
 def _session():
@@ -327,34 +462,64 @@ def _owned_ids(cookie, fan_id) -> set:
                                     if isinstance(v, dict)]}
     return set(_cached(f"owned:{fan_id}", 3600, build).get("ids") or [])
 
-def _is_excluded(rel, excl: list) -> bool:
-    artist = (rel.artist or "").lower().strip()
-    label_url = (rel.label_url or "").lower()
-    rel_url = rel.url or ""
+_VA_NAMES = {"various artists", "various", "va", "v/a", "v.a.", "compilation", "unknown artist"}
+_ARTIST_SPLIT = re.compile(r"\s*(?:,|&|\+|/|\bfeat\.?|\bft\.?|\bvs\.?)\s*")
+
+
+def _norm_artist(s) -> str:
+    return " ".join(unicodedata.normalize("NFKC", s if isinstance(s, str) else "").lower().split())
+
+
+def _artist_tokens(name) -> set:
+    """The artist name plus each name in "A & B" / "A, B" / "A feat. B" — never
+    "Various Artists". Mirrors artistTokens() in app.js."""
+    n = _norm_artist(name)
+    if not n:
+        return set()
+    toks = {n} | {p for p in _ARTIST_SPLIT.split(n) if p}
+    return toks - _VA_NAMES
+
+
+def _host(u) -> str:
+    try:
+        return (urlparse(u).netloc or "").lower() if isinstance(u, str) else ""
+    except ValueError:
+        return ""
+
+
+def _excl_hit(release_url, artist, artist_url, excl: list) -> bool:
+    """One rule for every list: an excluded release (exact URL), an artist excluded by
+    name (whole-name match on any of the credited names), or by artist-page URL (same
+    host — never a substring, so "dub" doesn't hide dubstep-label.bandcamp.com)."""
+    toks = None
+    ahost = None
     for e in excl:
-        match = e.get("match") or ""
+        m = e.get("match") if isinstance(e, dict) else None
+        if not isinstance(m, str) or not m:
+            continue
         if e.get("kind") == "release":
-            if match and match == rel_url:
+            if release_url and m == release_url:
                 return True
-        else:  # artist (by name, or label/band URL)
-            ml = match.lower()
-            if ml and (ml == artist or ml in label_url):
+        elif m.lower().startswith(("http://", "https://")):
+            if ahost is None:
+                ahost = _host(artist_url)
+            if ahost and _host(m) == ahost:
+                return True
+        else:
+            if toks is None:
+                toks = _artist_tokens(artist)
+            if _norm_artist(m) in toks:
                 return True
     return False
+
+
+def _is_excluded(rel, excl: list) -> bool:
+    return _excl_hit(rel.url or "", rel.artist, rel.label_url, excl)
 
 
 def _excluded_track(t: dict, excl: list) -> bool:
     """_is_excluded for frontend track dicts (releaseUrl / artist / artistUrl)."""
-    artist = (t.get("artist") or "").lower().strip()
-    aurl = (t.get("artistUrl") or "").lower()
-    for e in excl:
-        m = e.get("match") or ""
-        if e.get("kind") == "release":
-            if m and m == t.get("releaseUrl"):
-                return True
-        elif m and (m.lower() == artist or (aurl and m.lower() in aurl)):
-            return True
-    return False
+    return _excl_hit(t.get("releaseUrl") or "", t.get("artist"), t.get("artistUrl"), excl)
 
 
 def _version_info() -> dict:
@@ -380,6 +545,14 @@ def _version_info() -> dict:
 # HTTP handler
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 keep-alive: the WebView reuses a handful of connections instead
+    # of a TCP handshake (+ a new handler thread) per request. Safe because
+    # every response carries a Content-Length (or closes the connection).
+    protocol_version = "HTTP/1.1"
+    # Idle keep-alive connections (and stalled clients) give their thread back
+    # after this many seconds instead of pinning it forever.
+    timeout = 60
+
     def log_message(self, fmt, *args):  # noqa: A003
         sys.stderr.write("  %s\n" % (fmt % args))
 
@@ -388,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection and self.request_version == "HTTP/1.1":
+            self.send_header("Connection", "close")   # tell the client too
         self.end_headers()
         self.wfile.write(body)
 
@@ -402,8 +577,11 @@ class Handler(BaseHTTPRequestHandler):
         same-origin/none) and always pass."""
         origin = self.headers.get("Origin")
         if origin:
-            host = (urlparse(origin).hostname or "").lower()
-            port = urlparse(origin).port
+            try:   # a bad port / bracket raises ValueError: treat as foreign
+                parsed = urlparse(origin)
+                host, port = (parsed.hostname or "").lower(), parsed.port
+            except ValueError:
+                return False
             allowed = {"127.0.0.1", "localhost"}
             return host in allowed and port == _SERVER_PORT
         site = self.headers.get("Sec-Fetch-Site")
@@ -494,10 +672,16 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             # Client went away (e.g. aborted waveform fetch). Headers may
             # already be sent; just log so we don't raise out of the handler.
+            self.close_connection = True
             _log(f"stream_proxy: write failed {url} -- {e}")
 
     # -- routing ------------------------------------------------------------ #
     def do_GET(self):  # noqa: N802
+        # Keep-alive reuses this handler instance across requests: never let a
+        # previous POST's body leak into this one.
+        self._raw_body = None
+        if (self.headers.get("Content-Length") or "0").strip() not in ("", "0"):
+            self.close_connection = True   # a GET body is never read: don't reuse
         if not self._host_header_ok():
             return self._json({"ok": False, "error": "bad host"}, 421)
         u = urlparse(self.path)
@@ -509,6 +693,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._route_get(path, q)
         except Exception as e:  # noqa: BLE001 — last-resort: never drop the socket
             _log(f"GET {path} failed: {e!r}")
+            # A partial response may already be on the wire: don't reuse it.
+            self.close_connection = True
             try:
                 return self._json({"ok": False, "error": str(e)}, 500)
             except OSError:
@@ -609,7 +795,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/playlists":
             return self._json({"playlists": STATE["playlists"]})
         if path == "/api/cart":
-            return self._json({"ok": True, "cart": STATE["cart"]})
+            with _STATE_LOCK:
+                carts = STATE["carts"]
+            return self._json({"ok": True, "carts": carts, "cart": carts[0]["items"]})
         if path == "/api/fav_fans":
             return self._json({"ok": True, "fans": STATE["fav_fans"]})
         if path == "/api/local_hq":
@@ -656,6 +844,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
+        if path == "/api/cart/bandcamp/page":   # C8 desktop fallback helper page
+            page = bccart.helper_page(_qstr(q, "t", maxlen=64))
+            if page is None:
+                return self._json({"ok": False, "error": "expired"}, 404)
+            return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         if path.startswith("/api/"):
             return self._json({"ok": False, "error": "not found"}, 404)
         safe = os.path.normpath(path.lstrip("/"))
@@ -664,19 +857,25 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self):  # noqa: N802
+        # Early rejects below leave the request body unread on the socket;
+        # close so it is never parsed as the next keep-alive request.
         if not self._host_header_ok():
+            self.close_connection = True
             return self._json({"ok": False, "error": "bad host"}, 421)
         u = urlparse(self.path)
         path = u.path
         if not (self._same_origin_ok() and self._post_origin_ok()):
+            self.close_connection = True
             return self._json({"ok": False, "error": "cross-origin blocked"}, 403)
         # Body-size cap: read (at most MAX_BODY bytes) once, up front.
         raw_len = self.headers.get("Content-Length")
         try:
             n = int(raw_len) if raw_len not in (None, "") else 0
         except ValueError:
+            self.close_connection = True
             return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
         if n < 0:
+            self.close_connection = True
             return self._json({"ok": False, "error": "invalid Content-Length"}, 400)
         if n > MAX_BODY:
             self.close_connection = True   # unread body left on the socket
@@ -691,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._route_post(path)
         except Exception as e:  # noqa: BLE001 — last-resort: never drop the socket
             _log(f"POST {path} failed: {e!r}")
+            # A partial response may already be on the wire: don't reuse it.
+            self.close_connection = True
             try:
                 return self._json({"ok": False, "error": str(e)}, 500)
             except OSError:
@@ -717,12 +918,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._api_fav_fans()
         if path == "/api/stations":
             return self._api_stations()
+        if path == "/api/cart/bandcamp":
+            return self._api_cart_bandcamp()
         if path == "/api/follows":
             return self._api_follows()
         if path == "/api/tag":
             return self._api_tag()
         if path == "/api/event":
             return self._api_event()
+        if path == "/api/ff_seen":
+            return self._api_ff_seen()
         if path == "/api/copy":   # clipboard fallback for the WKWebView
             text = str(self._read_body().get("text") or "")[:2000]
             if platform_hooks.copy_text(text):
@@ -767,7 +972,7 @@ class Handler(BaseHTTPRequestHandler):
         with _STATE_LOCK:
             pls = STATE["playlists"]
             if action == "create":
-                name = (body.get("name") or "New playlist").strip()
+                name = (_bstr(body.get("name")) or "New playlist")[:200]
                 pid = (max([p["id"] for p in pls], default=0) + 1)
                 new_id = pid
                 pls.insert(0, {"id": pid, "name": name, "items": []})
@@ -776,18 +981,21 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "rename":
                 for p in pls:
                     if p["id"] == body.get("id"):
-                        p["name"] = (body.get("name") or p["name"]).strip()
+                        p["name"] = (_bstr(body.get("name")) or p["name"])[:200]
             elif action == "add_track":
-                tr = body.get("track") or {}
+                tr = _bdict(body.get("track"))
                 for p in pls:
                     if p["id"] == body.get("id"):
                         if not any(it.get("stream") == tr.get("stream") for it in p["items"]):
+                            # Server clock, always: a track copied from Liked or
+                            # another playlist carries that row's (older) stamp.
+                            tr["added_at"] = int(time.time())
                             p["items"].append(tr)
             elif action == "add_to_named":
                 # Find-or-create a playlist by name and append the track (deduped
                 # by release URL or stream). Used to auto-maintain "Downloaded".
-                name = (body.get("name") or "").strip()
-                tr = body.get("track") or {}
+                name = _bstr(body.get("name"))[:200]
+                tr = _bdict(body.get("track"))
                 if name and (tr.get("releaseUrl") or tr.get("stream")):
                     pl = next((p for p in pls if p.get("name") == name), None)
                     if pl is None:
@@ -799,6 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
                               (ku and it.get("releaseUrl") == ku)
                               for it in pl["items"])
                     if not dup:
+                        tr["added_at"] = int(time.time())
                         pl["items"].append(tr)
             elif action == "remove_track":
                 idx = body.get("index")
@@ -816,59 +1025,166 @@ class Handler(BaseHTTPRequestHandler):
             resp["id"] = new_id
         self._json(resp)
 
-    def _api_cart(self) -> None:
-        """In-app cart: releases or single tracks to buy, kept until bought/removed.
-        Actions: add {items:[...]}, remove {key}, clear, bought {key}, update {key, ...}."""
-        body = self._read_body()
+    # ---- in-app carts (contract C7) ----
+    _CART_KEEP = ("url", "title", "artist", "art_id", "item_id", "item_type", "band_id",
+                  "track", "track_url", "price", "currency", "nyp", "release")
+    _CARTS_MAX = 50          # carts per user
+    _CART_ITEMS_MAX = 2000   # items per cart
+
+    @staticmethod
+    def _cart_key(it: dict) -> str:
+        """Identity of a cart item: the release URL plus the (case-folded) track
+        title for a single track, empty for the whole release."""
+        return f"{it.get('url', '')}#{(it.get('track') or '').strip().lower()}"
+
+    @classmethod
+    def _cart_item(cls, raw) -> dict | None:
+        """Sanitize one item from the UI; None when it isn't a Bandcamp item."""
+        if not isinstance(raw, dict) or not _host_allowed(str(raw.get("url") or "")):
+            return None
+        it = {k: raw.get(k) for k in cls._CART_KEEP if raw.get(k) not in (None, "")}
+        for k in ("title", "artist", "track", "release"):
+            if k in it:
+                it[k] = str(it[k])[:300]
+        if it.get("track_url") and not _host_allowed(str(it["track_url"])):
+            it.pop("track_url")
+        it["key"] = cls._cart_key(it)
+        it["added"] = int(time.time())
+        return it
+
+    @classmethod
+    def _carts_apply(cls, carts: list, body: dict) -> tuple[list, dict]:
+        """Apply one POST /api/cart action to a copy of `carts`. Returns
+        (new carts, extra response fields); raises ValueError on a bad request.
+        Pure (no I/O), so it is unit-tested directly."""
+        import uuid
+        carts = [{**c, "items": list(c.get("items") or [])} for c in carts]
+        by_id = {c["id"]: c for c in carts}
         action = body.get("action")
-        keep = ("url", "title", "artist", "art_id", "item_id", "item_type", "band_id",
-                "track", "track_url", "price", "currency", "nyp", "release")
 
-        def key_of(it: dict) -> str:
-            return f"{it.get('url', '')}#{(it.get('track') or '').strip().lower()}"
+        def target_ids(required: bool = False) -> list:
+            ids = body.get("carts")
+            if isinstance(ids, list):
+                ids = [str(i) for i in ids]
+            elif body.get("cart") not in (None, ""):
+                ids = [str(body.get("cart"))]
+            elif required:
+                raise ValueError("no cart given")
+            else:
+                ids = [carts[0]["id"]]   # legacy: no cart -> the first one
+            known = [i for i in dict.fromkeys(ids) if i in by_id]
+            if not known:
+                raise ValueError("unknown cart")
+            return known
 
-        with _STATE_LOCK:
-            cart = list(STATE["cart"])
-            if action == "add":
-                have = {key_of(it) for it in cart}
-                added = 0
-                for raw in (body.get("items") or [])[:500]:
-                    if not isinstance(raw, dict) or not _host_allowed(str(raw.get("url") or "")):
+        def add_to(c: dict, items: list) -> int:
+            have = {it.get("key") for it in c["items"]}
+            n = 0
+            for it in items:
+                if it["key"] in have or len(c["items"]) >= cls._CART_ITEMS_MAX:
+                    continue
+                have.add(it["key"])
+                c["items"].append(dict(it))
+                n += 1
+            return n
+
+        def clean_items() -> list:
+            out = []
+            for raw in (body.get("items") or [])[:500]:
+                it = cls._cart_item(raw)
+                if it:
+                    out.append(it)
+            return out
+
+        def clean_name(default: str) -> str:
+            name = re.sub(r"\s+", " ", str(body.get("name") or "")).strip()[:80]
+            return name or default
+
+        extra: dict = {}
+        if action == "add":
+            items = clean_items()
+            extra["added"] = sum(add_to(by_id[i], items) for i in target_ids())
+        elif action in ("remove", "bought"):
+            keys = body.get("keys") if isinstance(body.get("keys"), list) else [body.get("key")]
+            keys = {str(k) for k in keys if k}
+            # A bought item is done everywhere; a removed one only leaves the given cart(s).
+            ids = [c["id"] for c in carts] if action == "bought" else target_ids()
+            removed = 0
+            for i in ids:
+                c = by_id[i]
+                n = len(c["items"])
+                c["items"] = [it for it in c["items"] if it.get("key") not in keys]
+                removed += n - len(c["items"])
+            extra["removed"] = removed
+        elif action == "toggle":
+            c = by_id[target_ids()[0]]
+            items = clean_items()[:1]
+            if not items:
+                raise ValueError("no item")
+            k = items[0]["key"]
+            if any(it.get("key") == k for it in c["items"]):
+                c["items"] = [it for it in c["items"] if it.get("key") != k]
+                extra["in"] = False
+            else:
+                add_to(c, items)
+                extra["in"] = True
+            extra["key"] = k
+        elif action == "update":
+            k = str(body.get("key") or "")
+            # Prices describe the item, not the cart: refresh every copy of it.
+            for c in carts:
+                for it in c["items"]:
+                    if it.get("key") != k:
                         continue
-                    it = {k: raw.get(k) for k in keep if raw.get(k) not in (None, "")}
-                    for k in ("title", "artist", "track", "release"):
-                        if k in it:
-                            it[k] = str(it[k])[:300]
+                    for f in ("price", "currency", "nyp", "track_url"):
+                        if f in body:
+                            it[f] = body[f]
                     if it.get("track_url") and not _host_allowed(str(it["track_url"])):
                         it.pop("track_url")
-                    it["key"] = key_of(it)
-                    it["added"] = int(time.time())
-                    if it["key"] in have:
-                        continue
-                    have.add(it["key"])
-                    cart.append(it)
-                    added += 1
-                resp_extra = {"added": added}
-            elif action in ("remove", "bought"):
-                k = str(body.get("key") or "")
-                cart = [it for it in cart if it.get("key") != k]
-                resp_extra = {}
-            elif action == "update":
-                k = str(body.get("key") or "")
-                for it in cart:
-                    if it.get("key") == k:
-                        for f in ("price", "currency", "nyp", "track_url"):
-                            if f in body:
-                                it[f] = body[f]
-                resp_extra = {}
-            elif action == "clear":
-                cart = []
-                resp_extra = {}
-            else:
-                return self._json({"ok": False, "error": "unknown action"}, 400)
-            STATE["cart"] = cart
-            _persist("cart", cart)
-        self._json({"ok": True, "cart": cart, **resp_extra})
+        elif action == "clear":
+            for i in target_ids(required=True):
+                by_id[i]["items"] = []
+        elif action == "create":
+            if len(carts) >= cls._CARTS_MAX:
+                raise ValueError(f"at most {cls._CARTS_MAX} carts")
+            cid = uuid.uuid4().hex[:8]
+            while cid in by_id:
+                cid = uuid.uuid4().hex[:8]
+            c = {"id": cid, "name": clean_name(f"Cart {len(carts) + 1}"), "items": [],
+                 "created": int(time.time())}
+            add_to(c, clean_items())
+            carts.append(c)
+            extra["id"] = cid
+        elif action == "rename":
+            c = by_id[target_ids(required=True)[0]]
+            c["name"] = clean_name(c["name"])
+        elif action == "delete":
+            gone = set(target_ids(required=True))
+            carts = [c for c in carts if c["id"] not in gone]
+            if not carts:   # there is always at least one cart
+                carts = [{"id": "default", "name": "Cart", "items": [], "created": int(time.time())}]
+        else:
+            raise ValueError("unknown action")
+        return carts, extra
+
+    def _api_cart(self) -> None:
+        """In-app carts (contract C7): releases or single tracks to buy, kept until
+        bought/removed. Actions: add {carts|cart, items}, remove {cart, key|keys},
+        bought {key|keys} (leaves every cart), toggle {cart, items:[one]}, update
+        {key, ...}, clear {cart}, create {name, items?}, rename {cart, name}, delete {cart}."""
+        body = self._read_body()
+        with _STATE_LOCK:
+            try:
+                carts, extra = self._carts_apply(STATE["carts"], body)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            STATE["carts"] = carts
+            STATE["cart"] = carts[0]["items"]
+            cfg = load_config()
+            cfg["carts"] = carts
+            cfg.pop("cart", None)   # migrated (see _load_carts)
+            save_config(cfg)
+        self._json({"ok": True, "carts": carts, "cart": carts[0]["items"], **extra})
 
     def _api_local_hq(self, q: dict) -> None:
         """Is this track on disk in full quality (a download, not an [LQ] copy)?
@@ -880,7 +1196,11 @@ class Handler(BaseHTTPRequestHandler):
         if not path:
             return self._json({"ok": False})
         fid = hashlib.sha1(path.encode("utf-8", "surrogatepass")).hexdigest()[:20]
-        _LOCAL_FILES[fid] = path
+        with _LOCAL_FILES_LOCK:
+            _LOCAL_FILES[fid] = path
+            _LOCAL_FILES.move_to_end(fid)
+            while len(_LOCAL_FILES) > _LOCAL_FILES_MAX:
+                _LOCAL_FILES.popitem(last=False)
         ext = os.path.splitext(path)[1].lower().lstrip(".")
         return self._json({"ok": True, "id": fid, "format": ext, "size": os.path.getsize(path),
                            "name": os.path.basename(path)})
@@ -888,7 +1208,11 @@ class Handler(BaseHTTPRequestHandler):
     def _api_local_file(self, q: dict) -> None:
         """Stream a downloaded file (Range requests, so seeking works on big WAVs).
         Only ids handed out by /api/local_hq are served."""
-        path = _LOCAL_FILES.get(_qstr(q, "id", maxlen=40))
+        fid = _qstr(q, "id", maxlen=40)
+        with _LOCAL_FILES_LOCK:
+            path = _LOCAL_FILES.get(fid)
+            if path:
+                _LOCAL_FILES.move_to_end(fid)
         if not path or not os.path.isfile(path):
             return self._json({"ok": False, "error": "not found"}, 404)
         size = os.path.getsize(path)
@@ -908,6 +1232,7 @@ class Handler(BaseHTTPRequestHandler):
             if start > end:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return None
         try:
@@ -923,11 +1248,13 @@ class Handler(BaseHTTPRequestHandler):
                 left = end - start + 1
                 while left > 0:
                     chunk = f.read(min(256 * 1024, left))
-                    if not chunk:
+                    if not chunk:   # file shrank: body is short of Content-Length
+                        self.close_connection = True
                         break
                     self.wfile.write(chunk)
                     left -= len(chunk)
         except OSError as e:   # client went away mid-stream (seek, track change)
+            self.close_connection = True
             _log(f"local_file: {e}")
         return None
 
@@ -1007,7 +1334,7 @@ class Handler(BaseHTTPRequestHandler):
                 sid = (max([s["id"] for s in sts], default=0) + 1)
                 sts.append({
                     "id": sid,
-                    "name": (body.get("name") or "Station").strip(),
+                    "name": (_bstr(body.get("name")) or "Station")[:200],
                     "tags": body.get("tags") or [],
                     "slice": body.get("slice") or "new",
                     "loc": body.get("loc") or [],
@@ -1020,7 +1347,7 @@ class Handler(BaseHTTPRequestHandler):
                 sid = body.get("id")
                 for s in sts:
                     if s.get("id") == sid:
-                        s["name"] = (body.get("name") or s.get("name") or "Station").strip()
+                        s["name"] = (_bstr(body.get("name")) or s.get("name") or "Station")[:200]
                         s["tags"] = body.get("tags") or []
                         s["slice"] = body.get("slice") or "new"
                         s["loc"] = body.get("loc") or []
@@ -1041,8 +1368,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "store unavailable"})
         body = self._read_body()
         action = body.get("action")
-        tag = (body.get("tag") or "").strip()
-        track = body.get("track") or {}
+        tag = _bstr(body.get("tag"))[:MAX_TEXT_LEN]
+        track = body.get("track")
+        if not isinstance(track, dict):
+            return self._json({"ok": False, "error": "missing track"}, 400)
         try:
             if action == "add" and tag:
                 store.tag_track(track, tag)
@@ -1119,7 +1448,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "not signed in"})
         try:
             sess = account.load_session()
-            fan_id = (sess or {}).get("identity", {}).get("fan_id")
+            fan_id = ((sess or {}).get("identity") or {}).get("fan_id")
             if not sess or not fan_id:
                 return self._json({"ok": False, "error": "not signed in"})
             token = _qstr(q, "token", maxlen=512) or None
@@ -1172,12 +1501,26 @@ class Handler(BaseHTTPRequestHandler):
         # personalize the feed. `strong_n` (deliberate signals) and the exclusion
         # count go in the cache key so a new like/download/dislike invalidates the
         # cached feed; frequent plays don't thrash it (they fold in on rebuild).
-        engagement = store.engagement() if store else None
+        # The cache key only needs the strong-event count (one indexed COUNT);
+        # the full engagement aggregate (a scan of every event) is computed
+        # only when a build actually runs.
         exclusions = STATE["exclusions"]
-        played = (engagement or {}).get("played") or []   # already-heard releases
-        strong_n = (engagement or {}).get("strong_n", 0)
-        key = (f"{fan_id}:{int(exclude)}:{int(free_only)}:{genre_key}"
-               f":{strong_n}:{len(exclusions)}:{focus_raw}")
+        # C5: seed=all|likes|playlist (&playlist=<id>).
+        seed_mode, pl_id, taste, liked, empty_reason, bad = _smartfeed_seeds(q)
+        if bad:
+            return self._json({"ok": False, "error": bad, "tracks": []}, 400)
+        if empty_reason:
+            return self._json({"ok": True, "tracks": [], "empty_reason": empty_reason,
+                               "seed": seed_mode, "cached": False})
+        try:
+            strong_n = store.strong_count() if store else 0
+        except Exception as e:  # noqa: BLE001 — personalization is optional
+            _log(f"smartfeed strong_count: {e}")
+            strong_n = 0
+        key = _smartfeed_key(fan_id, exclude, free_only, genre_key, strong_n,
+                             len(exclusions), focus_raw, seed_mode, pl_id,
+                             feed.seed_digest(taste))
+        seed_kw = {"taste": taste, "seed_mode": seed_mode, "liked_urls": liked}
         if not refresh:
             entry = _FEED_CACHE.get(key)
             if entry and (time.time() - entry["ts"]) < _FEED_TTL:
@@ -1187,46 +1530,56 @@ class Handler(BaseHTTPRequestHandler):
                 if (time.time() - entry["ts"]) > 3600:
                     self._prewarm_feed(key, cookie, fan_id, exclude, free_only,
                                        feed_genres=feed_genres, focus=focus,
-                                       engagement=engagement, exclusions=exclusions,
-                                       played=played)
-                return self._json({**entry["data"], "cached": True})
+                                       exclusions=exclusions, seed_kw=seed_kw)
+                return self._json({**entry["data"], "cached": True,
+                                   "seed": seed_mode})
+        engagement, played = _engagement()
         try:
             data = feed.build_feed(cookie, fan_id, limit=60,
                                    exclude_djsets=exclude, free_only=free_only,
                                    feed_genres=feed_genres, now=time.time(), focus=focus,
                                    engagement=engagement, exclusions=exclusions,
-                                   played=played)
-            if data.get("ok"):
-                _FEED_CACHE[key] = {"ts": time.time(), "data": data}
-            return self._json({**data, "cached": False})
+                                   played=played, **seed_kw)
+            if data.get("ok") and not _budget_starved(data):
+                _feed_cache_put(key, data)
+            return self._json({**data, "cached": False, "seed": seed_mode})
         except Exception as e:  # noqa: BLE001 — feed engine / upstream failure
             _log(f"smartfeed build: {e}")
             return self._json({"ok": False, "error": str(e), "tracks": []}, 502)
 
     def _prewarm_feed(self, key: str, cookie: str, fan_id, exclude: bool,
                       free_only: bool, feed_genres=None, focus="auto",
-                      engagement=None, exclusions=None, played=None) -> None:
+                      engagement=None, exclusions=None, played=None,
+                      seed_kw=None) -> None:
         """Rebuild a stale (but still cached) feed variant in the background and
         refresh `_FEED_CACHE[key]`. `_FEED_BUILDING` guards against starting a
         second build for the same key while one is already in flight."""
-        if key in _FEED_BUILDING:
-            return
-        _FEED_BUILDING.add(key)
+        with _CACHE_LOCK:   # check-and-add atomically: one build per key
+            # ...and at most _PREWARM_MAX builds in flight overall, so a burst
+            # of stale variants can't fan out into a thread (and ~40 upstream
+            # calls) each.
+            if key in _FEED_BUILDING or len(_FEED_BUILDING) >= _PREWARM_MAX:
+                return
+            _FEED_BUILDING.add(key)
 
         def _work():
+            nonlocal engagement, played
             try:
+                if engagement is None:
+                    engagement, played = _engagement()
                 data = feed.build_feed(cookie, fan_id, limit=60,
                                        exclude_djsets=exclude,
                                        free_only=free_only, focus=focus,
                                        feed_genres=feed_genres, now=time.time(),
                                        engagement=engagement, exclusions=exclusions,
-                                       played=played)
-                if data.get("ok"):
-                    _FEED_CACHE[key] = {"ts": time.time(), "data": data}
+                                       played=played, **(seed_kw or {}))
+                if data.get("ok") and not _budget_starved(data):
+                    _feed_cache_put(key, data)
             except Exception as e:  # noqa: BLE001
                 _log(f"feed pre-warm {key}: {e}")
             finally:
-                _FEED_BUILDING.discard(key)
+                with _CACHE_LOCK:
+                    _FEED_BUILDING.discard(key)
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -1362,6 +1715,11 @@ class Handler(BaseHTTPRequestHandler):
                 _log(f"textsearch session: {e}")
                 cookie = None
         try:
+            if types is None:
+                # Everything: artists & labels, album and track names, fans, plus the
+                # matching tags (the UI offers them as tag stations).
+                d = api.search_everything(query, cookie=cookie)
+                return self._json({"ok": True, "results": d["results"], "tags": d["tags"]})
             return self._json({"ok": True,
                                "results": api.search_results(query, types=types,
                                                              cookie=cookie)})
@@ -1467,7 +1825,7 @@ class Handler(BaseHTTPRequestHandler):
         band_id = str(body.get("band_id") or "").strip()
         if not band_id.isdigit():
             return self._json({"ok": False, "error": "invalid band_id"}, 400)
-        action = (body.get("action") or "unfollow").strip().lower()
+        action = (_bstr(body.get("action")) or "unfollow").lower()
         ref = str(body.get("artistUrl") or "")
         if not (ref and _host_allowed(ref)):
             ref = identity.get("url") or "https://bandcamp.com/"
@@ -1477,9 +1835,10 @@ class Handler(BaseHTTPRequestHandler):
             _log(f"bc_follow {band_id}: {e}")
             return self._json({"ok": False, "error": str(e)}, 502)
         if res.get("ok"):
-            _CACHE.pop(f"following:{fan_id}", None)       # the follow list changed
-            for k in [k for k in _CACHE if k.startswith("myfeed")]:
-                _CACHE.pop(k, None)
+            with _CACHE_LOCK:
+                _CACHE.pop(f"following:{fan_id}", None)   # the follow list changed
+                for k in [k for k in _CACHE if k.startswith("myfeed")]:
+                    _CACHE.pop(k, None)
             if action == "unfollow":
                 with _STATE_LOCK:
                     before = len(STATE["follows"])
@@ -1504,7 +1863,9 @@ class Handler(BaseHTTPRequestHandler):
                 "item_type": body.get("item_type"), "band_id": body.get("band_id"),
                 "genre_id": body.get("genre_id"), "album": body.get("album") or "",
                 "stream": body.get("stream") or "", "artistUrl": body.get("artistUrl") or "",
-                "art_id": body.get("art_id")}
+                "art_id": body.get("art_id"),
+                # epoch of the like: recent likes weigh more as feed seeds (C5)
+                "added_at": int(time.time())}
         with _STATE_LOCK:
             coll = STATE["collection"]
             if body.get("action") == "remove":
@@ -1521,6 +1882,38 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._json({"ok": True, "liked": True,
                     "collection_count": len(coll), "collection": coll})
+
+    def _api_cart_bandcamp(self) -> None:
+        """C8 fallback (no native bridge): POST {cart:id}. The user's Bandcamp cart
+        lives in their own browser (cookie cart_client_id on .bandcamp.com), which
+        this server can't reach, so nothing is added here: the items are resolved
+        (exact item ids / prices, unbuyable ones reported in `failed`) and `url`
+        is a local helper page opening each item's buy dialog (or the item's buy
+        dialog itself when there is only one). See bccart.py."""
+        body = self._read_body()
+        cid = str(body.get("cart") or "")
+        with _STATE_LOCK:
+            carts = STATE.get("carts") or []
+            cart = next((c for c in carts if str(c.get("id")) == cid), None) if cid else \
+                (carts[0] if carts else None)
+            items = [dict(it) for it in (cart or {}).get("items") or []]
+            name = str((cart or {}).get("name") or "Cart")
+        if cart is None:
+            return self._json({"ok": False, "error": "no such cart"}, 404)
+        res = bccart.prepare(items)
+        ok_items, failed = res["items"], res["failed"]
+        if not ok_items:
+            url = bccart.CART_URL
+        elif len(ok_items) == 1:
+            url = bccart.buy_url(ok_items[0]["url"])
+        else:
+            tok = bccart.store_helper_page(bccart.helper_html(name, ok_items, failed))
+            url = f"http://127.0.0.1:{_SERVER_PORT}/api/cart/bandcamp/page?t={tok}"
+        return self._json({
+            "ok": True, "url": url, "added": 0, "ready": len(ok_items), "failed": failed,
+            "manual": True,
+            "note": "Your Bandcamp cart lives in your browser: add each item from the page "
+                    "that opens (\u201cAdd to cart\u201d), then check out on Bandcamp."})
 
     def _read_body(self) -> dict:
         """The POST body as a JSON object ({} if empty/invalid/not an object).
@@ -1548,12 +1941,12 @@ class Handler(BaseHTTPRequestHandler):
     def _api_exclusions(self) -> None:
         body = self._read_body()
         action = body.get("action")
-        value = (body.get("value") or "").strip()
+        value = _bstr(body.get("value"))[:MAX_URL_LEN]
         with _STATE_LOCK:
             cur = STATE["exclusions"]
             if action == "add" and value:
-                kind = body.get("kind") or "artist"
-                label = (body.get("label") or value).strip()
+                kind = "release" if body.get("kind") == "release" else "artist"
+                label = (_bstr(body.get("label")) or value)[:300]
                 if not any(e["match"] == value and e["kind"] == kind for e in cur):
                     cur.append({"kind": kind, "match": value, "label": label})
             elif action == "remove":
@@ -1566,11 +1959,44 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- static ------------------------------------------------------------- #
     def _serve_file(self, rel: str, ctype: str) -> None:
-        full = os.path.join(WEB_DIR, rel)
-        if not os.path.isfile(full):
+        root = os.path.realpath(WEB_DIR)
+        try:
+            full = os.path.realpath(os.path.join(root, rel))
+            inside = os.path.commonpath([root, full]) == root
+        except ValueError:   # NUL byte, mixed drives, ...
+            inside = False
+        # Never serve anything outside web/ (traversal, absolute paths, or a
+        # symlink pointing elsewhere).
+        if not inside or not os.path.isfile(full):
             return self._send(404, b"not found", "text/plain")
-        with open(full, "rb") as f:
-            self._send(200, f.read(), ctype)
+        try:
+            etag, body, gz = _static_entry(full, ctype)
+        except OSError as e:
+            _log(f"static {rel}: {e}")
+            return self._send(404, b"not found", "text/plain")
+        inm = self.headers.get("If-None-Match") or ""
+        if etag in [t.strip() for t in inm.split(",")] or inm.strip() == "*":
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return None
+        use_gz = gz is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        payload = gz if use_gz else body
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        # no-cache = "store, but revalidate": a reload costs one 304 instead of
+        # re-sending ~400 KB of JS/CSS, and an updated app.js is never stale.
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        if gz is not None:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        self.wfile.write(payload)
+        return None
 
     # -- API: search -------------------------------------------------------- #
     def _api_search(self, q: dict) -> None:
@@ -1604,6 +2030,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "smart": True, "results": rows})
             except Exception as e:  # noqa: BLE001 — fall back to the plain scan
                 _log(f"search smart: {e}")
+        errors: list = []
         try:
             rels, next_cursor = bot.search_page(
                 tags=tags,
@@ -1612,15 +2039,21 @@ class Handler(BaseHTTPRequestHandler):
                 ("top" if slice_ == "rec" else "new"),
                 category_id=0, max_results=max_results,
                 free_only=not include_paid, cookie=cookie, cursor=cursor,
-                geoname_id=geoname, max_pages=20)
+                geoname_id=geoname, max_pages=20, errors=errors)
             excl = STATE["exclusions"]
             if excl:
                 rels = [r for r in rels if not _is_excluded(r, excl)]
             if verify:
                 rels = [bot.verify(r, cookie=cookie) for r in rels]
                 rels = [r for r in rels if r.verified_free is not False]
-            self._json({"ok": True, "count": len(rels), "cursor": next_cursor,
-                        "results": [asdict(r) for r in rels]})
+            out = {"ok": True, "count": len(rels), "cursor": next_cursor,
+                   "results": [asdict(r) for r in rels]}
+            if errors and next_cursor:
+                # Interrupted by a network/HTTP error (contract C4): `cursor`
+                # is where to RETRY from, not end-of-listing.
+                out["error"] = errors[-1]
+                out["retry"] = True
+            self._json(out)
         except Exception as e:  # noqa: BLE001 — upstream/network failure
             _log(f"search: {e}")
             self._json({"ok": False, "error": str(e)}, 502)
@@ -1642,10 +2075,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             offset = _qint(q, "cursor", _qint(q, "rot", 0, 0, 10**6), 0, 10**6)
             max_results = _qint(q, "max", 60, 10, 120)
-            pack = (_qstr(q, "pack", maxlen=40) or _qstr(q, "genre", maxlen=40)
-                    or freefinds.DEFAULT_PACK).lower()
-            if pack not in freefinds.GENRE_PACKS and pack != freefinds.DANCE_ALL:
-                pack = freefinds.DEFAULT_PACK
+            # One pack id or several, comma-separated ("house,techno" = union of
+            # their lanes); unknown ids are dropped, none left = All dance.
+            pack = freefinds.normalize_pack(
+                _qstr(q, "pack", maxlen=400) or _qstr(q, "genre", maxlen=400)
+                or freefinds.DEFAULT_PACK)
             surprise = _qstr(q, "mode", maxlen=16).lower() in ("surprise", "random")
             bucket = _qstr(q, "bucket", "curated", 16).lower()
             if "mass_upload" in _qstr(q, "include", maxlen=64).lower().split(","):
@@ -1655,6 +2089,15 @@ class Handler(BaseHTTPRequestHandler):
             owned = _owned_ids(cookie, fan_id) if cookie else set()
             heard = set(store.played_releases()) if (
                 store and _qstr(q, "hide_heard", "1", 4) not in ("0", "false")) else set()
+            # A visit id from the UI: a new visit gets a fresh served order that
+            # skips everything already seen on screen or played (no replays).
+            session = _qstr(q, "sess", maxlen=40) or None
+            seen = set()
+            if session and store:
+                try:
+                    seen = store.ff_seen_urls() | heard
+                except Exception as e:  # noqa: BLE001
+                    _log(f"freefinds seen: {e}")
             excl = STATE["exclusions"]
 
             def excluded(it):
@@ -1671,6 +2114,7 @@ class Handler(BaseHTTPRequestHandler):
                 refresh=refresh or (surprise and offset == 0), surprise=surprise,
                 per_label=_qint(q, "per_label", 2, 0, 20),
                 owned=owned, heard=heard, excluded=excluded,
+                session=session, seen=seen,
                 verify=_qint(q, "verify", 0, 0, 12),
                 verify_fn=lambda u: bot.release_free_status(
                     u, cookie=BROWSER.cookie_header or None),
@@ -1690,10 +2134,10 @@ class Handler(BaseHTTPRequestHandler):
         with _STATE_LOCK:
             follows = STATE["follows"]
             if action == "add":
-                tr = body.get("track") or {}
-                artist = (tr.get("artist") or "").strip()
+                tr = _bdict(body.get("track"))
+                artist = _bstr(tr.get("artist"))
                 if artist:
-                    key = (tr.get("artistUrl") or artist).strip().lower()
+                    key = (_bstr(tr.get("artistUrl")) or artist).lower()
                     hit = next((f for f in follows if _follow_key(f) == key), None)
                     if hit is None:
                         follows.insert(0, {
@@ -1711,7 +2155,7 @@ class Handler(BaseHTTPRequestHandler):
                                 hit[k] = tr.get(k)
                     _persist("follows", follows)
             elif action == "remove":
-                key = (body.get("key") or "").strip().lower()
+                key = _bstr(body.get("key")).lower()
                 follows[:] = [f for f in follows if _follow_key(f) != key]
                 _persist("follows", follows)
             elif action == "clear":
@@ -1719,12 +2163,24 @@ class Handler(BaseHTTPRequestHandler):
                 _persist("follows", follows)
         return self._json({"ok": True, "added": added, "follows": STATE["follows"]})
 
+    def _api_ff_seen(self) -> None:
+        """Free Finds releases that were on screen (batched by the UI). Best-effort."""
+        body = self._read_body()
+        urls = body.get("urls") if isinstance(body.get("urls"), list) else []
+        n = 0
+        if store:
+            try:
+                n = store.mark_ff_seen([u for u in urls[:500] if isinstance(u, str) and _host_allowed(u)])
+            except Exception as e:  # noqa: BLE001 — never fail the UI over this
+                _log(f"ff_seen: {e}")
+        self._json({"ok": True, "n": n})
+
     def _api_event(self) -> None:
         """Record an in-app engagement event (play/complete/skip/like/download/
         playlist/tag/dislike) used to personalize My Feed. Best-effort — a store
         hiccup or unknown kind never fails the request."""
         body = self._read_body()
-        kind = (body.get("kind") or "").strip()
+        kind = _bstr(body.get("kind"))
         track = body.get("track")
         if store and isinstance(track, dict):
             try:
@@ -1750,6 +2206,61 @@ class Handler(BaseHTTPRequestHandler):
 
 
 
+# Static web assets, read (and gzipped) once and kept in memory: full path ->
+# ((mtime_ns, size), etag, body, gzipped body | None). Re-read when the file's
+# mtime/size changes (dev edits). Bounded: only files under web/ are cached,
+# and anything over _STATIC_MAX_BYTES is served without caching.
+_STATIC_CACHE: dict = {}
+_STATIC_LOCK = threading.Lock()
+_STATIC_MAX_BYTES = 2 * 1024 * 1024
+_GZIP_MIN_BYTES = 1024
+
+
+def _compressible(ctype: str) -> bool:
+    return ctype.startswith(("text/", "image/svg", "application/json",
+                             "application/javascript"))
+
+
+def _accepts_gzip(header) -> bool:
+    """True if an Accept-Encoding header allows gzip (honours gzip;q=0)."""
+    for part in (header or "").split(","):
+        name, _, params = part.partition(";")
+        if name.strip().lower() not in ("gzip", "*"):
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            k, _, v = param.partition("=")
+            if k.strip().lower() == "q":
+                try:
+                    q = float(v)
+                except ValueError:
+                    q = 0.0
+        return q > 0
+    return False
+
+
+def _static_entry(full: str, ctype: str):
+    """(etag, body, gzipped_body_or_None) for a static file, cached."""
+    st = os.stat(full)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _STATIC_LOCK:
+        hit = _STATIC_CACHE.get(full)
+    if hit is not None and hit[0] == sig:
+        return hit[1], hit[2], hit[3]
+    with open(full, "rb") as f:
+        body = f.read()
+    etag = '"%x-%x"' % (st.st_mtime_ns, len(body))
+    gz = None
+    if _compressible(ctype) and len(body) >= _GZIP_MIN_BYTES:
+        gz = gzip.compress(body, compresslevel=6, mtime=0)
+        if len(gz) >= len(body):
+            gz = None
+    if len(body) <= _STATIC_MAX_BYTES:
+        with _STATIC_LOCK:
+            _STATIC_CACHE[full] = (sig, etag, body, gz)
+    return etag, body, gz
+
+
 def _guess_type(path: str) -> str:
     return {
         ".css": "text/css", ".js": "text/javascript",
@@ -1770,6 +2281,42 @@ def _free_port(preferred: int = 8777) -> int:
         except OSError:
             continue
     return 0
+
+
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer (daemon thread per connection) with a ceiling on
+    concurrent connections: past _MAX_CONNECTIONS the accept loop waits for a
+    slot instead of spawning threads without bound (each holds a stack + any
+    in-flight upstream response). With keep-alive the UI needs ~6."""
+    daemon_threads = True
+    request_queue_size = 64   # listen backlog: the UI fires bursts of fetches
+    _MAX_CONNECTIONS = 48
+
+    def __init__(self, *a, **kw):
+        self._slots = threading.BoundedSemaphore(self._MAX_CONNECTIONS)
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        self._slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()   # thread never started
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        # A client dropping an idle keep-alive socket (WebView reload, app
+        # backgrounded) is routine, not a server error — don't log a traceback.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError,
+                                          ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def start_server(port: int = 8777):
@@ -1801,11 +2348,12 @@ def start_server(port: int = 8777):
     p = _free_port(port)
     global _SERVER_PORT
     _SERVER_PORT = p
-    httpd = ThreadingHTTPServer(("127.0.0.1", p), Handler)
+    httpd = _Server(("127.0.0.1", p), Handler)
     return httpd, p
 
 
 def main(argv=None) -> int:
+    import argparse   # CLI entry only: keep it off the app's startup path
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8777)
     ap.add_argument("--no-open", action="store_true")
@@ -1816,6 +2364,7 @@ def main(argv=None) -> int:
     print(f"Bandcamp Digger running at {url}", file=sys.stderr)
 
     if not args.no_open:   # dev mode: the UI in the default browser
+        import webbrowser
         threading.Thread(target=lambda: (time.sleep(0.6), webbrowser.open(url)),
                          daemon=True).start()
     try:

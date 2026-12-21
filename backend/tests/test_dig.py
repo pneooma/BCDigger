@@ -137,6 +137,18 @@ class NewReleasesTests(unittest.TestCase):
             dig.new_releases("c", 1, days=45, max_pages=5, now=NOW)
         self.assertEqual(ff.call_count, 1)
 
+    def test_stuck_fractional_cursor_stops_paging(self):
+        """A feed whose oldest_story_date doesn't move (and is fractional, so
+        it never equalled the int cursor we sent) must not be re-fetched
+        until max_pages runs out."""
+        page = feed_page([story()], oldest=NOW - 1000.5)
+        with mock.patch.object(api, "fan_feed", return_value=page) as ff, \
+                mock.patch.object(api, "all_following", return_value=[]):
+            out = dig.new_releases("c", 1, days=45, max_pages=8, now=NOW)
+        self.assertTrue(out["ok"])
+        self.assertEqual(ff.call_count, 2)
+        self.assertEqual(len(out["tracks"]), 1)
+
     def test_malformed_streaming_url_does_not_sink_feed(self):
         """One story whose track_list entry has a non-dict streaming_url must
         not wipe out the whole feed (other stories are fine)."""
@@ -249,6 +261,29 @@ class SupporterRadioTests(unittest.TestCase):
                 mock.patch.object(api, "collection_items", return_value=self._items(5)):
             out = dig.supporter_radio("a", 0)
         self.assertNotIn("None", out["tracks"][0]["reason"])
+
+
+class BandIdCacheTests(unittest.TestCase):
+    def setUp(self):
+        dig._BAND_ID_CACHE.clear()
+        self.addCleanup(dig._BAND_ID_CACHE.clear)
+
+    def test_memoized_and_bounded_lru(self):
+        import bandcamp_bot
+        calls = []
+
+        def page(url, cookie=None):
+            calls.append(url)
+            return '"band_id": %d' % len(calls)
+        with mock.patch.object(bandcamp_bot, "_get_text", page), \
+                mock.patch.object(dig, "_BAND_ID_MAX", 3):
+            self.assertEqual(dig.resolve_band_id("https://a.bandcamp.com/"), 1)
+            self.assertEqual(dig.resolve_band_id("https://a.bandcamp.com/music"), 1)
+            self.assertEqual(len(calls), 1)                      # memoized
+            for n in "bcd":
+                dig.resolve_band_id(f"https://{n}.bandcamp.com")
+            self.assertEqual(len(dig._BAND_ID_CACHE), 3)          # capped
+            self.assertNotIn("a.bandcamp.com", dig._BAND_ID_CACHE)  # oldest evicted
 
 
 if __name__ == "__main__":

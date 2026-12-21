@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated: Bandcamp Digger icon (record dug out of a slanted sleeve with a waveform) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" 
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M41.11,54.80 A19.00,19.00 0 1,1 70.89,54.80 ZM52.80,43.00 a3.20,3.20 0 1,0 6.40,0 a3.20,3.20 0 1,0 -6.40,0 Z" />
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M37.00,57.00 L81.00,57.00 L75.00,77.00 L31.00,77.00 ZM40.50,64.50 L42.90,64.50 L41.40,69.50 L39.00,69.50 ZM45.40,62.50 L47.80,62.50 L45.10,71.50 L42.70,71.50 ZM50.45,60.00 L52.85,60.00 L48.65,74.00 L46.25,74.00 ZM54.15,62.00 L56.55,62.00 L53.55,72.00 L51.15,72.00 ZM59.35,59.00 L61.75,59.00 L56.95,75.00 L54.55,75.00 ZM62.45,63.00 L64.85,63.00 L62.45,71.00 L60.05,71.00 ZM67.35,61.00 L69.75,61.00 L66.15,73.00 L63.75,73.00 ZM70.60,64.50 L73.00,64.50 L71.50,69.50 L69.10,69.50 Z" />
+</vector>

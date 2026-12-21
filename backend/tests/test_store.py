@@ -70,6 +70,31 @@ class SchemaTests(StoreTestCase):
         self.assertNotIn("library", tables)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
 
+    def test_failed_commit_does_not_wedge_connection(self):
+        real = store.connect()
+
+        class FailingCommit:
+            def __init__(self, conn):
+                self._c = conn
+
+            def execute(self, sql, *a):
+                if sql.strip().upper() == "COMMIT":
+                    raise sqlite3.OperationalError("database is locked")
+                return self._c.execute(sql, *a)
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+        store._conn = FailingCommit(real)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                store.tag_track({"releaseUrl": "u", "title": "t"}, "x")
+        finally:
+            store._conn = real
+        self.assertFalse(real.in_transaction)
+        store.tag_track({"releaseUrl": "u", "title": "t"}, "y")   # still writable
+        self.assertEqual(store.tags_for("u#t"), ["y"])
+
     def test_reconnects_when_path_changes(self):
         other = os.path.join(self.tmp, "other.db")
         c2 = store.connect(other)
@@ -186,6 +211,37 @@ class EventTests(StoreTestCase):
         store.connect().execute("DROP TABLE events")
         e = store.engagement(now=NOW)
         self.assertEqual((e["n"], e["seeds"]), (0, []))
+        self.assertEqual(store.played_releases(), [])
+
+    def test_strong_count_matches_engagement(self):
+        for kind in ("download", "like", "play", "skip", "dislike", "playlist",
+                     "complete", "tag"):
+            store.record_event(kind, self.TRACK, now=NOW)
+        self.assertEqual(store.strong_count(), store.engagement(now=NOW)["strong_n"])
+        self.assertEqual(store.strong_count(), 4)
+
+    def test_played_releases_memo_tracks_writes_and_prunes(self):
+        store.record_event("play", self.TRACK, now=NOW)
+        self.assertEqual(store.played_releases(), ["https://a.bc/album/x"])   # memoized
+        store.record_event("skip", {"releaseUrl": "https://b.bc/album/y"}, now=NOW)
+        store.record_event("like", {"releaseUrl": "https://c.bc/album/z"}, now=NOW)
+        self.assertEqual(set(store.played_releases()),
+                         {"https://a.bc/album/x", "https://b.bc/album/y"})
+        # The returned list is a copy: mutating it can't poison the memo.
+        store.played_releases().append("junk")
+        self.assertNotIn("junk", store.played_releases())
+        # A retention prune that deletes rows invalidates the memo.
+        store.record_event("play", {"releaseUrl": "https://old"}, now=NOW - 800 * DAY)
+        self.assertIn("https://old", store.played_releases())
+        store._last_prune = 0.0
+        store.record_event("play", self.TRACK, now=NOW)
+        self.assertNotIn("https://old", store.played_releases())
+
+    def test_played_memo_is_per_connection(self):
+        store.record_event("play", self.TRACK, now=NOW)
+        self.assertEqual(len(store.played_releases()), 1)
+        store.connect(os.path.join(self.tmp, "other.db"))
+        store.init_db()
         self.assertEqual(store.played_releases(), [])
 
 

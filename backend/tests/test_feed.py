@@ -109,11 +109,13 @@ class BuildFeedTests(FeedTestCase):
         out = self.run_feed(limit=10, use_wishlist=True)
         self.assertTrue(out["ok"], out.get("error"))
         ids = [t["item_id"] for t in out["tracks"]]
-        self.assertEqual(ids[0], 100)                  # owned by both neighbors
+        # Owned by both neighbors -> near the top. (104, a wishlist pick of
+        # the neighbor who co-owns TWO seeds, may edge it out: overlap bonus.)
+        self.assertIn(100, ids[:2])
         self.assertNotIn(1, ids)                       # already owned
         self.assertNotIn(103, ids)                     # VA comp dropped by default
         self.assertEqual(len(ids), len(set(ids)))
-        top = out["tracks"][0]
+        top = next(t for t in out["tracks"] if t["item_id"] == 100)
         self.assertEqual(top["stream"], "https://s/100")
         self.assertEqual(top["cooccur"], 2)
         for k in ("title", "artist", "releaseUrl", "reason", "score", "item_type"):
@@ -140,6 +142,18 @@ class BuildFeedTests(FeedTestCase):
         ids = {t["item_id"] for t in out["tracks"]}
         self.assertTrue(out["ok"])
         self.assertFalse(ids & {100, 101, 102})
+
+    def test_artist_excluded_by_url_is_dropped(self):
+        """An artist exclusion stored as a band URL (not a name) must still
+        keep that artist out of the feed, as server._excluded_track does."""
+        bc = FakeBandcamp()
+        bc.collections[10]["items"][1]["band_url"] = "https://a101.bandcamp.com"
+        out = self.run_feed(bc, limit=20, exclusions=[
+            {"kind": "artist", "match": "https://a101.bandcamp.com"}])
+        self.assertTrue(out["ok"])
+        ids = {t["item_id"] for t in out["tracks"]}
+        self.assertNotIn(101, ids)
+        self.assertIn(100, ids)
 
     def test_genre_focus_demotes_off_genre(self):
         on = self.run_feed(limit=20, focus="off")
@@ -199,6 +213,31 @@ class BuildFeedTests(FeedTestCase):
         self.assertTrue(out["ok"])
         self.assertEqual([t["item_id"] for t in out["tracks"]], [102])
         self.assertEqual(out["stats"]["free_kept"], 1)
+
+    def test_older_collection_pages_still_exclude_and_overlap(self):
+        import threading
+        bc = FakeBandcamp()
+        bc.collections[ME]["last_token"] = "t1"
+        collectors_started = threading.Event()
+        overlapped = []
+        real_coll, real_tc = bc.collection_items, bc.tralbum_collectors
+
+        def coll(fid, older_than_token=None, count=40, cookie=None):
+            if fid == ME and older_than_token == "t1":
+                # only returns early if neighbor lookups run meanwhile
+                overlapped.append(collectors_started.wait(2))
+                return {"items": [item(100)], "more_available": False}
+            return real_coll(fid, older_than_token, count, cookie)
+
+        def tc(*a, **k):
+            collectors_started.set()
+            return real_tc(*a, **k)
+        bc.collection_items, bc.tralbum_collectors = coll, tc
+        out = self.run_feed(bc)
+        ids = [t["item_id"] for t in out["tracks"]]
+        self.assertNotIn(100, ids)          # owned (on an older page): never recommended
+        self.assertIn(101, ids)
+        self.assertEqual(overlapped, [True])
 
     def test_limit_respected(self):
         bc = FakeBandcamp()

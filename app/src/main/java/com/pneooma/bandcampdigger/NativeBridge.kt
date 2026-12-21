@@ -8,15 +8,29 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.util.Log
+import com.chaquo.python.PyObject
 import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import java.io.File
 
-/** Static helpers called from Python (hooks) and from the JS bridge. */
+/** Static helpers called from Python (hooks) and from the JS bridge. Holds only
+ *  the Application context — never an Activity or a View. */
 object NativeBridge {
     private const val TAG = "BcdNative"
     @JvmStatic lateinit var app: android.app.Application
+    private val pyLock = Any()
+
+    /** Start Chaquopy on first use. Slow (unpacks/loads the interpreter), so keep it
+     *  off the main thread: BcdApp warms it on a background thread at process start. */
+    fun ensurePython() {
+        if (Python.isStarted()) return
+        synchronized(pyLock) { if (!Python.isStarted()) Python.start(AndroidPlatform(app)) }
+    }
 
     @JvmStatic fun filesDir(): String = app.filesDir.absolutePath
+    @Suppress("DEPRECATION")
+    @JvmStatic fun downloadsDir(): String =
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
     @JvmStatic fun musicDir(): String =
         (app.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: app.filesDir).absolutePath
 
@@ -54,12 +68,18 @@ object NativeBridge {
         android.media.MediaScannerConnection.scanFile(app, arrayOf(path), null, null)
     }
 
-    fun py() = Python.getInstance().getModule("bcd_android")
+    fun py(): PyObject { ensurePython(); return Python.getInstance().getModule("bcd_android") }
 
-    /** Call a bcd_android function and return its result as real JSON (a Python
-     *  dict's toString() is Python repr — 'logged_in': True — not JSON). */
-    fun pyJson(name: String, vararg args: Any): String =
-        Python.getInstance().getModule("json").callAttr("dumps", py().callAttr(name, *args)).toString()
+    /** Call a bcd_android function and return its result as real JSON. Those
+     *  functions already return a json.dumps() string; a dict (whose toString() is
+     *  Python repr — 'logged_in': True — not JSON) is serialised here. Never
+     *  json.dumps a str again: that double-encodes it into a JSON string literal. */
+    fun pyJson(name: String, vararg args: Any): String {
+        val r = py().callAttr(name, *args)
+        val py = Python.getInstance()
+        val isStr = py.builtins.callAttr("isinstance", r, py.builtins["str"]).toBoolean()
+        return if (isStr) r.toString() else py.getModule("json").callAttr("dumps", r).toString()
+    }
 
     fun logoutNative() {
         val r = py().callAttr("logout").toString()

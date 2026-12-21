@@ -37,7 +37,7 @@ class LoginActivity : ComponentActivity() {
                     catch (e: Throwable) { "{\"logged_in\":false}" }
                     handler.post {
                         checking = false
-                        if (json.contains("\"logged_in\": true") || json.contains("\"logged_in\":true")) finishWith(json)
+                        if (loggedIn(json)) finishWith(json)
                     }
                 }.start()
             }
@@ -85,9 +85,13 @@ class LoginActivity : ComponentActivity() {
         }.start()
     }
 
+    private fun loggedIn(json: String) =
+        try { org.json.JSONObject(json).optBoolean("logged_in") } catch (_: Exception) { false }
+
     private fun finishWith(json: String) {
         if (done) return
         done = true
+        CookieManager.getInstance().flush()
         val l = listener; listener = null
         l?.invoke(json)
         finish()
@@ -95,10 +99,13 @@ class LoginActivity : ComponentActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        if (!done) { done = true; listener?.invoke("{\"logged_in\":false}"); listener = null }
+        if (!done) { done = true; val l = listener; listener = null; l?.invoke("{\"logged_in\":false}") }
+        (web.parent as? ViewGroup)?.removeView(web)
         web.destroy()
         super.onDestroy()
     }
 
+    /** Set by JsBridge for the login() in flight. The callback only holds weak
+     *  references to the main activity/WebView, and is cleared once invoked. */
     companion object { @Volatile var listener: ((String) -> Unit)? = null }
 }

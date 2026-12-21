@@ -62,6 +62,65 @@ class PlatformHooksTests(unittest.TestCase):
                 ph.open_url("https://x")
                 wo.assert_called_once_with("https://x")
 
+    def test_darwin_open_failures_return_false(self):
+        import subprocess
+        with mock.patch.object(ph, "_DARWIN", True):
+            for exc in (FileNotFoundError("open"), subprocess.TimeoutExpired("open", 10)):
+                with mock.patch("subprocess.run", side_effect=exc):
+                    self.assertFalse(ph.reveal("/a"))
+                    self.assertFalse(ph.open_folder("/a"))
+            done = subprocess.CompletedProcess(["open"], 1)
+            with mock.patch("subprocess.run", return_value=done):
+                self.assertFalse(ph.open_folder("/missing"))
+            done.returncode = 0
+            with mock.patch("subprocess.run", return_value=done):
+                self.assertTrue(ph.reveal("/a"))
+
+    def test_failed_secret_write_leaves_no_tmp(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"BCD_SUPPORT_DIR": d}), \
+                mock.patch.object(ph, "_DARWIN", False):
+            self.assertFalse(ph.secret_set("me", object()))   # not JSON-serializable
+            self.assertFalse(os.path.exists(os.path.join(d, "secrets.json.tmp")))
+
+    def test_darwin_secret_set_keeps_password_off_argv(self):
+        import subprocess
+        pw = 'p@ss "w\\rd\n-w leak'
+        done = subprocess.CompletedProcess(["security"], 0)
+        with mock.patch.object(ph, "_DARWIN", True), \
+                mock.patch("subprocess.run", return_value=done) as run:
+            self.assertTrue(ph.secret_set('me"@x.com', pw))
+        argv = run.call_args.args[0]
+        self.assertEqual(argv, ["security", "-i"])
+        self.assertFalse(any(pw in a or "leak" in a for a in argv))
+        cmd = run.call_args.kwargs["input"]
+        # one command line; account quoted for security's parser; password
+        # only as hex, never in clear text
+        self.assertEqual(cmd.count("\n"), 1)
+        self.assertTrue(cmd.startswith('add-generic-password -U -a "me\\"@x.com" -s '))
+        self.assertIn('"%s"' % ph.KEYCHAIN_SERVICE, cmd)
+        self.assertTrue(cmd.rstrip("\n").endswith("-X " + pw.encode().hex()))
+        self.assertNotIn("leak", cmd)
+
+    def test_darwin_secret_set_failures(self):
+        import subprocess
+        with mock.patch.object(ph, "_DARWIN", True):
+            with mock.patch("subprocess.run",
+                            return_value=subprocess.CompletedProcess(["security"], 44)):
+                self.assertFalse(ph.secret_set("me", "pw"))
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError("security")):
+                self.assertFalse(ph.secret_set("me", "pw"))
+            # A newline in the account could inject a second command: refused
+            # before anything runs.
+            with mock.patch("subprocess.run", side_effect=AssertionError("ran")):
+                self.assertFalse(ph.secret_set("me\ndelete-keychain", "pw"))
+
+    def test_security_quote(self):
+        self.assertEqual(ph._security_quote('a b"c\\d'), '"a b\\"c\\\\d"')
+        for bad in ("a\nb", "a\rb", "a\0b"):
+            with self.assertRaises(ValueError):
+                ph._security_quote(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

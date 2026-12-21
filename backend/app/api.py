@@ -80,6 +80,7 @@ from collections import OrderedDict
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 # Reuse the desktop-Chrome User-Agent string used elsewhere so all of the app's
 # traffic looks consistent to Bandcamp.
@@ -182,14 +183,15 @@ class _TTLCache:
                 del self._data[key]
                 return None
             self._data.move_to_end(key)
-        # Deep copy so callers that mutate a response can't poison the cache.
-        return copy.deepcopy(value)
+        # Deep copy so callers that mutate a response can't poison the cache
+        # (immutable str/bytes values — what _request stores — need none).
+        return value if isinstance(value, (str, bytes)) else copy.deepcopy(value)
 
     def set(self, key, value, ttl: float) -> None:
         if ttl <= 0 or self.max_entries <= 0:
             return
         now = time.monotonic()
-        stored = copy.deepcopy(value)
+        stored = value if isinstance(value, (str, bytes)) else copy.deepcopy(value)
         with self._lock:
             self._data[key] = (now + ttl, stored)
             self._data.move_to_end(key)
@@ -253,7 +255,13 @@ def _request(
     if key is not None:
         cached = _CACHE.get(key)
         if cached is not None:
-            return cached
+            # Cached as the raw JSON text: re-parsing hands every caller a
+            # private copy ~3x faster than deepcopy, and the text is several
+            # times smaller in memory than the decoded object graph.
+            try:
+                return _as_dict(json.loads(cached))
+            except ValueError:
+                pass
 
     data = None
     extra = None
@@ -284,6 +292,12 @@ def _request(
                 enc = (resp.headers.get("Content-Encoding") or "").lower()
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code} {e.reason} from {url}"
+            # An HTTPError owns the (unread) response body/socket; release it
+            # now rather than leaking one connection per failed attempt.
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001 — closing is best-effort
+                pass
             if e.code in (404, 410) and url.startswith(MOBILE_API_BASE):
                 log.warning("api: %s — the mobile API version (/%s/) may have "
                             "changed; check MOBILE_API_VERSION",
@@ -293,6 +307,11 @@ def _request(
             if not (e.code == 429 or 500 <= e.code < 600):
                 log.warning("api: %s", last_err)
                 return {"error": last_err}
+            if e.code == 429:   # pause ALL Bandcamp traffic, not just this thread
+                try:
+                    _limiter().note_throttle(e.headers.get("Retry-After") if e.headers else None)
+                except Exception:  # noqa: BLE001
+                    pass
             retry_http = e
         except urllib.error.URLError as e:
             # Network-level hiccup (DNS, refused, TLS, connect timeout).
@@ -307,6 +326,10 @@ def _request(
             log.error("api: %s", last_err)
             return {"error": last_err}
         else:
+            try:
+                _limiter().note_ok()
+            except Exception:  # noqa: BLE001
+                pass
             return _decode(url, raw_bytes, enc, key, ttl)
 
         if attempt >= MAX_TRIES - 1:
@@ -329,7 +352,9 @@ def _decode(url: str, raw_bytes: bytes, enc: str, key, ttl: float) -> dict:
     if "gzip" in enc:
         try:
             raw_bytes = gzip.decompress(raw_bytes)
-        except (OSError, EOFError) as e:
+        except (OSError, EOFError, zlib.error) as e:
+            # zlib.error (corrupt deflate stream after a valid gzip header) is
+            # not an OSError subclass, so it must be listed explicitly.
             err = f"bad gzip from {url}: {e}"
             log.warning("api: %s", err)
             return {"error": err}
@@ -340,11 +365,15 @@ def _decode(url: str, raw_bytes: bytes, enc: str, key, ttl: float) -> dict:
         err = f"bad JSON from {url}: {e}"
         log.warning("api: %s", err)
         return {"error": err}
-    # Normalize so the public API always hands back a dict.
-    out = body if isinstance(body, dict) else {"results": body}
+    out = _as_dict(body)
     if key is not None and "error" not in out:
-        _CACHE.set(key, out, ttl)
+        _CACHE.set(key, raw, ttl)
     return out
+
+
+def _as_dict(body) -> dict:
+    """Normalize so the public API always hands back a dict."""
+    return body if isinstance(body, dict) else {"results": body}
 
 
 def _retry_after_seconds(http_err: urllib.error.HTTPError | None) -> float | None:
@@ -448,9 +477,10 @@ def tralbum_details(band_id: int, tralbum_id: int, tralbum_type: str = "a",
     {"error": "..."} on failure.
     """
     tt = tralbum_type if tralbum_type in ("a", "t") else "a"
-    url = (f"{TRALBUM_DETAILS_URL}?band_id={band_id}"
-           f"&tralbum_id={tralbum_id}&tralbum_type={tt}")
-    return _request(url, method="GET", cookie=cookie)
+    # urlencode so a non-numeric id can't smuggle extra query parameters.
+    qs = urllib.parse.urlencode({"band_id": band_id, "tralbum_id": tralbum_id,
+                                 "tralbum_type": tt})
+    return _request(f"{TRALBUM_DETAILS_URL}?{qs}", method="GET", cookie=cookie)
 
 
 def band_details(band_id: int, cookie: str | None = None) -> dict:
@@ -459,8 +489,8 @@ def band_details(band_id: int, cookie: str | None = None) -> dict:
     Returns the parsed response dict (discography, bio, etc.), or
     {"error": "..."} on failure.
     """
-    url = f"{BAND_DETAILS_URL}?band_id={band_id}"
-    return _request(url, method="GET", cookie=cookie)
+    qs = urllib.parse.urlencode({"band_id": band_id})
+    return _request(f"{BAND_DETAILS_URL}?{qs}", method="GET", cookie=cookie)
 
 
 def band_discography(band_id: int, cookie: str | None = None) -> dict:
@@ -843,7 +873,7 @@ def collection_to_tracks(resp: dict) -> list[dict]:
             # when the fan bought / wishlisted it (epoch secs) — powers the fan feed
             try:
                 t["added"] = int(email.utils.parsedate_to_datetime(it.get("added") or it.get("purchased")).timestamp())
-            except (TypeError, ValueError, IndexError):
+            except (TypeError, ValueError, IndexError, OverflowError):
                 t["added"] = None
             out.append(t)
     return out
@@ -885,6 +915,11 @@ def search_results(query: str, types: str | None = None,
     data = search(query, types=types, cookie=cookie)
     if not isinstance(data, dict) or "error" in data:
         return []
+    return _normalize_search(data)
+
+
+def _normalize_search(data: dict) -> list[dict]:
+    """The row normalizer behind search_results() (one parsed autocomplete response)."""
 
     results = None
     auto = data.get("auto")
@@ -918,6 +953,7 @@ def search_results(query: str, types: str | None = None,
             continue  # junk entry
 
         band = _first(r, "band_name", "band", "artist")
+        album = _first(r, "album_name") if kind == "t" else None
         art_id = _first(r, "art_id", "img_id", "image_id")
         item_id = _first(r, "id", "item_id", "tralbum_id", "fan_id")
         # For a band/label/fan the entity id IS the result id; albums carry band_id.
@@ -944,5 +980,74 @@ def search_results(query: str, types: str | None = None,
             "band_id": band_id,
             "item_type": item_type,
             "stream": stream,
+            "album": album,
         })
     return out
+
+
+def _search_tags(data) -> list[dict]:
+    """Tags / genres Bandcamp matched for the query (the response's "tag" and "genre"
+    blocks): [{"name": display name, "tag": norm_name, "count": n}]."""
+    out, seen = [], set()
+    for k in ("genre", "tag"):
+        block = data.get(k) if isinstance(data, dict) else None
+        for m in (block.get("matches") if isinstance(block, dict) else None) or []:
+            if not isinstance(m, dict):
+                continue
+            norm = str(m.get("norm_name") or "").strip()
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            name = " ".join(str(m.get("display_name") or norm.replace("-", " ")).split())
+            out.append({"name": name, "tag": norm, "count": m.get("count") or 0})
+    return out[:8]
+
+
+def search_everything(query: str, cookie: str | None = None) -> dict:
+    """Search ALL of Bandcamp for `query`: artists & labels, albums and tracks (track
+    names), plus the matching tags/genres. Bandcamp's autocomplete caps an unfiltered
+    query at a mixed ~50 (mostly albums), so each type is asked for separately (up to
+    50 each), concurrently — the shared rate limiter still spaces the requests.
+
+    Returns {"results": [...search_results rows...], "tags": [...]}; artists first
+    (a name hit is usually what you typed), then tracks and albums interleaved in
+    Bandcamp's own rank order, then a few fans. Never raises."""
+    from concurrent.futures import ThreadPoolExecutor
+    q = (query or "").strip()
+    if not q:
+        return {"results": [], "tags": []}
+    filters = ["b", "t", "a", "f"]
+    # "" (unfiltered) is only asked for its tag/genre matches — filtered queries omit them.
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        raw = dict(zip(filters + [""], ex.map(
+            lambda f: search(q, types=f, limit=50, cookie=cookie), filters + [""])))
+    tags = _search_tags(raw.get(""))
+    rows = {}
+    for f in filters:
+        d = raw.get(f)
+        if not isinstance(d, dict) or "error" in d:
+            rows[f] = []
+            continue
+        # reuse the normalizer on this one response
+        rows[f] = [r for r in _normalize_search(d) if r.get("kind") == f]
+    seen: set = set()
+    out: list[dict] = []
+
+    def put(r):
+        u = r.get("url") or f"{r.get('kind')}:{r.get('item_id')}"
+        if u in seen:
+            return
+        seen.add(u)
+        out.append(r)
+
+    for r in rows["b"][:15]:
+        put(r)
+    t, a = rows["t"], rows["a"]
+    for i in range(max(len(t), len(a))):
+        if i < len(t):
+            put(t[i])
+        if i < len(a):
+            put(a[i])
+    for r in rows["f"][:5]:
+        put(r)
+    return {"results": out, "tags": tags}

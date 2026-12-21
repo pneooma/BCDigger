@@ -19,7 +19,9 @@ Standard library only. All network access goes through ``fetch`` (defaults to
 """
 from __future__ import annotations
 
+import collections
 import email.utils
+import functools
 import math
 import random
 import re
@@ -73,6 +75,9 @@ MAX_WORKERS = 3          # overlaps latency; the shared limiter caps the rate
 DEFAULT_BUDGET = 10      # discover requests per call (adaptive, see scan())
 MAX_BUDGET = 40
 PAGE_SIZE = 60
+LANE_MAX_ERRORS = 3      # consecutive failures before a lane is given up on
+MAX_POOLS = 12           # pools kept in memory (least recently used dropped first)
+POOL_MAX_ITEMS = 4000    # a pool stops growing here (~ many pages of "more")
 
 
 def packs() -> list:
@@ -85,13 +90,51 @@ def packs() -> list:
     return out
 
 
+def pack_ids(pack) -> list:
+    """The genre pack ids selected by `pack`: one id, a comma-separated list
+    ("house,techno") or a list. Unknown ids are dropped; an empty selection or
+    one that includes "dance-all" means every pack ([] = All dance)."""
+    raw = pack.split(",") if isinstance(pack, str) else list(pack or [])
+    want = {str(p).strip().lower() for p in raw if str(p).strip()}
+    if not want or DANCE_ALL in want:
+        return []
+    return [p for p in GENRE_PACKS if p in want]     # canonical (GENRE_PACKS) order
+
+
+def normalize_pack(pack) -> str:
+    """Canonical pack key: "dance-all", one pack id, or several ids joined by
+    commas in GENRE_PACKS order, so "techno,house" and "house,techno" share one
+    pool. Anything unknown falls back to All dance."""
+    ids = pack_ids(pack)
+    if not ids or len(ids) == len(GENRE_PACKS):
+        return DANCE_ALL
+    return ",".join(ids)
+
+
+def pack_label(pack) -> str:
+    ids = pack_ids(pack)
+    if not ids:
+        return "All dance"
+    return " + ".join(GENRE_PACKS[p][0] for p in ids)
+
+
 def pack_lanes(pack: str, deep: bool = False, extra_tags=None, rng=None) -> list:
     """Lanes (tag tuples) for a pack, ordered so that the first budget covers
     every genre with the best co-tag before going deeper. Custom tags
-    (`extra_tags`) form their own pack. `deep` adds plain-genre lanes (no
-    co-tag) at the end, for NYP releases nobody tagged as free."""
+    (`extra_tags`) form their own pack. Several packs ("house,techno") give the
+    union of their lanes, round-robin so every selected style leads early.
+    `deep` adds plain-genre lanes (no co-tag) at the end, for NYP releases
+    nobody tagged as free."""
+    multi = pack_ids(pack) if isinstance(pack, str) and "," in pack else []
     if extra_tags:
         genres = [tuple(t for t in extra_tags if t)]
+    elif len(multi) > 1:
+        per = [GENRE_PACKS[p][1] for p in multi]
+        genres = []
+        for i in range(max(len(x) for x in per)):
+            genres += [x[i] for x in per if i < len(x)]
+    elif multi:
+        genres = list(GENRE_PACKS[multi[0]][1])
     elif pack == DANCE_ALL or pack not in GENRE_PACKS:
         # Round-robin over packs so a small budget still spans every style.
         per = [GENRE_PACKS[p][1] for p in GENRE_PACKS]
@@ -118,7 +161,8 @@ def free_kind(raw: dict) -> str | None:
     (so $0 + not set = name-your-price); isFreeDownload marks plain freebies."""
     if raw.get("isFreeDownload") or raw.get("is_free_download"):
         return "free_download"
-    amount = (raw.get("price") or {}).get("amount")
+    price = raw.get("price")
+    amount = price.get("amount") if isinstance(price, dict) else None
     if not isinstance(amount, (int, float)) or amount != 0:
         return None
     set_price = raw.get("isSetPrice", raw.get("is_set_price"))
@@ -175,7 +219,9 @@ def parse(raw: dict, lane: tuple) -> dict | None:
 # --------------------------------------------------------------------------- #
 # Mass-upload classifier
 # --------------------------------------------------------------------------- #
+@functools.lru_cache(maxsize=4096)
 def _ts(date_str: str) -> float | None:
+    # Pure, and called for every item on every score/classify pass: memoized.
     if not date_str:
         return None
     try:
@@ -293,25 +339,36 @@ def score(item: dict, now: float | None = None, owned=(), heard=()) -> float:
 
 
 def rank(items: list, now=None, owned=(), heard=(), per_label: int = 2,
-         jitter: float = 0.0, rng=None) -> list:
+         jitter: float = 0.0, rng=None, limit: int | None = None) -> list:
     """Score + greedy diversity re-rank: each further pick from the same
-    account loses 0.8, and past `per_label` picks drops behind everyone else."""
+    account loses 0.8, and past `per_label` picks drops behind everyone else.
+    With `limit`, only the first `limit` picks are diversified (the greedy pass
+    is O(n^2)); the rest follow by score — `find` only serves one page."""
     rng = rng or random
     for it in items:
         it["score"] = score(it, now, owned, heard)
     base = {id(it): it["score"] + (rng.random() * jitter if jitter else 0) for it in items}
+    lab = {id(it): (it.get("label_url") or "").lower() for it in items}
     left = sorted(items, key=lambda it: -base[id(it)])
     out, counts = [], {}
-    while left:
-        def eff(it):
-            c = counts.get((it.get("label_url") or "").lower(), 0)
-            return base[id(it)] - 0.8 * c - (100 if per_label and c >= per_label else 0)
-        best = max(left, key=eff)
-        left.remove(best)
-        k = (best.get("label_url") or "").lower()
+    while left and (limit is None or len(out) < limit):
+        # Same pick as max(left, key=effective score), but the penalties only
+        # ever lower a score and `left` is sorted by base score, so the scan
+        # stops once no base score can beat the best effective one found.
+        bi, bv = 0, None
+        for i, it in enumerate(left):
+            b = base[id(it)]
+            if bv is not None and b <= bv:
+                break
+            c = counts.get(lab[id(it)], 0)
+            v = b - 0.8 * c - (100 if per_label and c >= per_label else 0)
+            if bv is None or v > bv:
+                bi, bv = i, v
+        best = left.pop(bi)
+        k = lab[id(best)]
         counts[k] = counts.get(k, 0) + 1
         out.append(best)
-    return out
+    return out + left
 
 
 # --------------------------------------------------------------------------- #
@@ -325,15 +382,19 @@ class Pool:
         self.lanes = list(lanes)
         self.cursor = {ln: "*" for ln in self.lanes}   # None == exhausted
         self.yields: dict = {}                           # lane -> (free, seen)
+        self.lane_errors: dict = {}                      # lane -> consecutive failures
         self.items: dict = {}                            # url -> item
         self.order: list = []                            # served order (urls)
         self.served_bucket: dict = {}                    # url -> bucket when served
+        self.session = None                              # client visit the served order belongs to
         self.stats = {"requests": 0, "results": 0, "free_hits": 0, "errors": 0}
         self.ts = time.time()
         self.lock = threading.RLock()
 
     def exhausted(self) -> bool:
-        return all(c is None for c in self.cursor.values())
+        """Nothing more to fetch: every lane ran dry, or the pool is full."""
+        return len(self.items) >= POOL_MAX_ITEMS or \
+            all(c is None for c in self.cursor.values())
 
     def next_lanes(self, k: int) -> list:
         """Unstarted lanes first (in pack order), then started ones by free yield."""
@@ -384,16 +445,25 @@ def scan(pool: Pool, budget: int, want_new: int, fetch=None, cookie=None,
                 if err is not None or not isinstance(data, dict):
                     pool.stats["errors"] += 1
                     print(f"[!] freefinds lane {lane}: {err}", file=sys.stderr)
-                    # keep the cursor; but don't loop forever on a dead lane
-                    if pool.stats["errors"] > 6:
+                    # keep the cursor; but don't loop forever on a dead lane.
+                    # Counted PER LANE: a pool-wide count killed every lane
+                    # after its first hiccup once 6 errors had piled up anywhere.
+                    n_err = pool.lane_errors.get(lane, 0) + 1
+                    pool.lane_errors[lane] = n_err
+                    if n_err >= LANE_MAX_ERRORS:
                         pool.cursor[lane] = None
                     continue
+                pool.lane_errors.pop(lane, None)
                 if data.get("error_type"):          # unknown tag / bad slice
                     pool.cursor[lane] = None
                     continue
                 res = data.get("results") or []
                 free = 0
+                if not isinstance(res, list):
+                    res = []
                 for raw in res:
+                    if not isinstance(raw, dict):
+                        continue
                     it = parse(raw, lane)
                     if it is None:
                         continue
@@ -416,7 +486,7 @@ def scan(pool: Pool, budget: int, want_new: int, fetch=None, cookie=None,
     return added
 
 
-_POOLS: dict = {}
+_POOLS: collections.OrderedDict = collections.OrderedDict()   # LRU, <= MAX_POOLS
 _POOLS_LOCK = threading.Lock()
 
 
@@ -427,6 +497,7 @@ def get_pool(pack: str, slice_: str, geoname=None, deep=False, extra_tags=None,
     with _POOLS_LOCK:
         p = _POOLS.get(key)
         if p and not refresh and time.time() - p.ts < POOL_TTL:
+            _POOLS.move_to_end(key)
             return p
         lanes = pack_lanes(pack, deep=deep, extra_tags=extra_tags,
                            rng=random if pack == DANCE_ALL else None)
@@ -434,9 +505,14 @@ def get_pool(pack: str, slice_: str, geoname=None, deep=False, extra_tags=None,
             random.shuffle(lanes)
         p = Pool(key, lanes, slice_, geoname)
         _POOLS[key] = p
-        # drop stale pools
-        for k in [k for k, v in _POOLS.items() if time.time() - v.ts > POOL_TTL * 2]:
+        _POOLS.move_to_end(key)
+        # drop stale pools, then the least recently used beyond the cap (every
+        # distinct custom-tag search makes a pool of up to POOL_MAX_ITEMS items)
+        now = time.time()
+        for k in [k for k, v in _POOLS.items() if now - v.ts > POOL_TTL * 2]:
             _POOLS.pop(k, None)
+        while len(_POOLS) > MAX_POOLS:
+            _POOLS.popitem(last=False)
         return p
 
 
@@ -444,16 +520,25 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
          offset: int = 0, bucket: str = "curated", budget: int = DEFAULT_BUDGET,
          geoname=None, deep=False, extra_tags=None, refresh=False, surprise=False,
          per_label: int = 2, owned=(), heard=(), excluded=None, verify: int = 0,
-         verify_fn=None, fetch=None, cookie=None, now=None) -> dict:
+         verify_fn=None, fetch=None, cookie=None, now=None, session=None,
+         seen=()) -> dict:
     """Serve one page of free finds. Pages are stable: `offset` indexes the
     pool's served order, so 'more' never repeats an item. Returns the payload
-    for /api/freefinds (see server)."""
+    for /api/freefinds (see server).
+
+    `session` identifies one visit of the Free Finds page: a NEW session starts a
+    fresh served order (the fetched pool is kept), so reopening the page doesn't
+    replay the releases you already scrolled past. `seen` (releases you've seen or
+    heard before) are left out of fresh picks; if too few unseen ones remain, the
+    seen ones come back last rather than leaving the page empty."""
     if slice_ not in VALID_SLICES:
         slice_ = "rand" if surprise else "top"
     if surprise:
         slice_ = "rand"
     if bucket not in ("curated", "mass_upload", "all"):
         bucket = "curated"
+    if not extra_tags and isinstance(pack, str) and "," in pack:
+        pack = normalize_pack(pack)       # several packs: one order-independent pool key
     pool = get_pool(pack, slice_, geoname, deep, extra_tags, refresh, surprise)
     t0, req0 = time.time(), pool.stats["requests"]
 
@@ -468,15 +553,23 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         return bucket == "all" or it.get("bucket", "curated") == bucket
 
     with pool.lock:
+        if session and session != pool.session:
+            pool.session = session
+            pool.order = []
+            pool.served_bucket = {}
         served = set(pool.order)
         # grow until there are enough unserved items for this page
-        need = offset + max_results - len(pool.order)
+        # (counted per bucket: curated pages served earlier don't fill a
+        # mass-upload page, and vice versa)
+        need = offset + max_results - sum(
+            1 for u in pool.order if bucket == "all" or pool.served_bucket.get(u) == bucket)
         spent = 0
-        if pack == DANCE_ALL and pool.stats["requests"] == 0 and not extra_tags:
+        if (pack == DANCE_ALL or "," in pack) and pool.stats["requests"] == 0 and not extra_tags:
             spent = min(budget, 2 * MAX_WORKERS)
             scan(pool, spent, 10**6, fetch=fetch, cookie=cookie)
         while need > 0 and spent < budget and not pool.exhausted():
-            avail = sum(1 for it in eligible() if in_bucket(it) and it["url"] not in served)
+            avail = sum(1 for it in eligible() if in_bucket(it) and it["url"] not in served
+                        and it["url"] not in seen)
             if avail >= need:
                 break
             step = min(budget - spent, max(MAX_WORKERS, math.ceil((need - avail) / 20)))
@@ -486,12 +579,19 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         pool_by_bucket = {"curated": 0, "mass_upload": 0}
         for it in items:
             pool_by_bucket[it.get("bucket", "curated")] += 1
-        ranked = rank([it for it in items if it["url"] not in served],
-                      now=now, owned=owned, heard=heard, per_label=per_label,
-                      jitter=1.0 if surprise else 0.0)
         # Serve order is per bucket: page = served-in-bucket[offset:offset+max]
         ordered = [u for u in pool.order
                    if bucket == "all" or pool.served_bucket.get(u) == bucket]
+        # Only the picks this page still needs get the O(n^2) diversity pass.
+        want = max(0, offset + max_results - len(ordered))
+        fresh = [it for it in items if it["url"] not in served and in_bucket(it)]
+        unseen = [it for it in fresh if it["url"] not in seen] if seen else fresh
+        ranked = rank(unseen, now=now, owned=owned, heard=heard, per_label=per_label,
+                      jitter=1.0 if surprise else 0.0, limit=want)
+        if seen and len(ranked) < want and pool.exhausted():
+            # Out of unseen releases: fall back to ones seen before, least recent last.
+            ranked += rank([it for it in fresh if it["url"] in seen], now=now, owned=owned,
+                           heard=heard, per_label=per_label, limit=want - len(ranked))
         for it in ranked:
             if len(ordered) >= offset + max_results:
                 break
@@ -502,14 +602,25 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         page = [pool.items[u] for u in ordered[offset:offset + max_results] if u in pool.items]
 
     if verify and verify_fn:
-        for it in page[:verify]:
-            if it.get("verified_free") is None:
-                try:
-                    st = verify_fn(it["url"]) or {}
-                    it["verified_free"] = st.get("free")
-                    it["requires_email"] = st.get("requires_email")
-                except Exception as e:  # noqa: BLE001
-                    print(f"[!] freefinds verify {it['url']}: {e}", file=sys.stderr)
+        todo = [it for it in page[:verify] if it.get("verified_free") is None]
+
+        def _verify(it):
+            try:
+                return verify_fn(it["url"]) or {}
+            except Exception as e:  # noqa: BLE001
+                print(f"[!] freefinds verify {it['url']}: {e}", file=sys.stderr)
+                return None
+        # Independent page fetches: overlap them (the shared limiter still
+        # spaces the requests); results are applied on this thread.
+        if len(todo) > 1:
+            with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(todo))) as ex:
+                statuses = list(ex.map(_verify, todo))
+        else:
+            statuses = [_verify(it) for it in todo]
+        for it, st in zip(todo, statuses):
+            if st is not None:
+                it["verified_free"] = st.get("free")
+                it["requires_email"] = st.get("requires_email")
         page = [it for it in page if it.get("verified_free") is not False]
 
     st = pool.stats

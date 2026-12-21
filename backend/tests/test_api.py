@@ -48,6 +48,24 @@ class RequestTests(unittest.TestCase):
                         return_value=FakeResp(b'{"a": 1}')):
             self.assertEqual(api._request(self.url), {"a": 1})
 
+    def test_cached_get_returns_private_copies(self):
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResp(b'{"items": [{"a": 1}]}')) as uo:
+            first = api._request(self.url)
+            first["items"][0]["a"] = "mutated"       # caller mutates its result
+            second = api._request(self.url)
+            third = api._request(self.url)
+        self.assertEqual(uo.call_count, 1)            # served from the cache
+        self.assertEqual(second, {"items": [{"a": 1}]})
+        self.assertIsNot(second, third)
+        self.assertIsNot(second["items"], third["items"])
+
+    def test_cached_non_dict_body_stays_wrapped(self):
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp(b'[1, 2]')) as uo:
+            api._request(self.url)
+            self.assertEqual(api._request(self.url), {"results": [1, 2]})
+        self.assertEqual(uo.call_count, 1)
+
     def test_non_dict_body_is_wrapped(self):
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResp(b'[1, 2]')):
@@ -69,6 +87,27 @@ class RequestTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen",
                         return_value=FakeResp(b"notgzip", {"Content-Encoding": "gzip"})):
             self.assertIn("error", api._request(self.url))
+
+    def test_corrupt_deflate_after_valid_gzip_header_returns_error(self):
+        # A valid gzip header followed by a broken deflate stream raises
+        # zlib.error (not OSError) — must not escape _request.
+        body = gzip.compress(b'{"ok": true}' * 50)
+        body = body[:12] + b"\xff" * 20 + body[32:]
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResp(body, {"Content-Encoding": "gzip"})):
+            self.assertIn("error", api._request(self.url))
+
+    def test_http_error_body_is_closed(self):
+        errs = [_http_error(404), _http_error(503), _http_error(503)]
+        m = mock.Mock(side_effect=errs[:1])
+        with mock.patch("urllib.request.urlopen", m):
+            api._request(self.url)
+        self.assertTrue(errs[0].fp is None or errs[0].fp.closed)
+        m = mock.Mock(side_effect=errs[1:] + [FakeResp(b"{}")])
+        with mock.patch("urllib.request.urlopen", m):
+            api._request(self.url + "/retry")
+        for e in errs[1:]:
+            self.assertTrue(e.fp is None or e.fp.closed)
 
     def test_404_not_retried(self):
         m = mock.Mock(side_effect=_http_error(404))
@@ -297,6 +336,15 @@ class TralbumTracksTests(unittest.TestCase):
             api.tralbum_tracks(1, 2, "bogus")
             self.assertIn("tralbum_type=a", m.call_args.args[0])
 
+    def test_ids_are_url_encoded(self):
+        with mock.patch.object(api, "_request", return_value={}) as m:
+            api.tralbum_details("1&evil=1", 2, "a")
+            self.assertNotIn("&evil=", m.call_args.args[0])
+            api.band_details("3&x=y")
+            self.assertNotIn("&x=", m.call_args.args[0])
+            api.band_details(42)
+            self.assertTrue(m.call_args.args[0].endswith("band_details?band_id=42"))
+
 
 class BandDiscographyTests(unittest.TestCase):
     def test_sorted_latest_first_unparseable_last(self):
@@ -352,3 +400,38 @@ class AllFollowingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SearchEverything(unittest.TestCase):
+    """search_everything(): one call per type + an unfiltered one for tags, merged."""
+
+    def _fake(self, query, types=None, limit=20, cookie=None):
+        rows = {
+            "b": [{"type": "b", "id": 1, "name": "Artist", "item_url_root": "https://artist.bandcamp.com"}],
+            "t": [{"type": "t", "id": 10, "name": f"Track {i}", "band_name": "Artist",
+                   "album_name": "LP", "item_url_path": f"https://artist.bandcamp.com/track/t{i}"} for i in range(3)],
+            "a": [{"type": "a", "id": 20, "name": "LP", "band_name": "Artist",
+                   "item_url_path": "https://artist.bandcamp.com/album/lp"}],
+            "f": [],
+            "": [],
+        }[types or ""]
+        out = {"auto": {"results": rows}}
+        if not types:
+            out["tag"] = {"matches": [{"norm_name": "deep-house", "display_name": "Deep   House", "count": 3}]}
+        return out
+
+    def test_merges_types_and_returns_tags(self):
+        from unittest import mock
+        with mock.patch.object(api, "search", side_effect=self._fake):
+            d = api.search_everything("x")
+        kinds = [r["kind"] for r in d["results"]]
+        self.assertEqual(kinds[0], "b")                       # artists first
+        self.assertEqual(kinds[1:], ["t", "a", "t", "t"])     # tracks & albums interleaved
+        self.assertEqual(d["results"][1]["album"], "LP")      # tracks carry their album
+        self.assertEqual(d["tags"], [{"name": "Deep House", "tag": "deep-house", "count": 3}])
+
+    def test_upstream_errors_degrade_to_empty(self):
+        from unittest import mock
+        with mock.patch.object(api, "search", return_value={"error": "boom"}):
+            self.assertEqual(api.search_everything("x"), {"results": [], "tags": []})
+        self.assertEqual(api.search_everything("  "), {"results": [], "tags": []})

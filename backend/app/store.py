@@ -137,7 +137,18 @@ def _tx():
                 log.warning("store: rollback failed: %s", e)
             raise
         else:
-            conn.execute("COMMIT")
+            try:
+                conn.execute("COMMIT")
+            except BaseException:
+                # A failed COMMIT (e.g. SQLITE_BUSY / disk full) leaves the
+                # transaction open on the shared connection, and every later
+                # BEGIN would then fail with "cannot start a transaction
+                # within a transaction". Roll back so the connection recovers.
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error as e:
+                    log.warning("store: rollback after failed commit failed: %s", e)
+                raise
 
 
 def _now() -> str:
@@ -226,7 +237,15 @@ def _mig_v3(conn: sqlite3.Connection) -> None:
                  "ON events(kind, release_url)")
 
 
-_MIGRATIONS = (_mig_v1, _mig_v2, _mig_v3)
+def _mig_v4(conn: sqlite3.Connection) -> None:
+    # Releases the user has actually SEEN in Free Finds (a row on screen ~1 s), so
+    # a new visit serves new releases instead of replaying the same first page.
+    conn.execute("CREATE TABLE IF NOT EXISTS ff_seen ("
+                 "url TEXT PRIMARY KEY, first REAL NOT NULL, last REAL NOT NULL, n INTEGER NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_ff_seen_last ON ff_seen(last)")
+
+
+_MIGRATIONS = (_mig_v1, _mig_v2, _mig_v3, _mig_v4)
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -237,6 +256,10 @@ def _prune(conn: sqlite3.Connection, now: Optional[float] = None) -> None:
     conn.execute("DELETE FROM events WHERE ts < ?", (ts - _EVENT_PRUNE_S,))
     conn.execute("DELETE FROM tagged_items WHERE track_key NOT IN "
                  "(SELECT track_key FROM track_tags)")
+    try:   # "seen" memory for Free Finds: forget after the same retention window
+        conn.execute("DELETE FROM ff_seen WHERE last < ?", (ts - _EVENT_PRUNE_S,))
+    except sqlite3.Error:
+        pass   # table not created yet (pre-v4 schema mid-migration)
 
 
 @_locked
@@ -253,8 +276,10 @@ def init_db() -> sqlite3.Connection:
             # PRAGMA can't take bound parameters; `version` is a trusted int.
             c.execute(f"PRAGMA user_version = {int(version)}")
         log.info("store: migrated schema to v%d", version)
+    global _played_memo
     with _tx() as c:
         _prune(c)
+    _played_memo = None
     _last_prune = time.time()
     return conn
 
@@ -444,9 +469,17 @@ def record_event(kind: str, track: dict, completion=None, now=None) -> None:
         )
         # Retention pruning is throttled: a DELETE per play is wasted work.
         wall = time.time()
+        pruned = False
         if wall - _last_prune >= _PRUNE_EVERY_S:
-            conn.execute("DELETE FROM events WHERE ts < ?", (ts - _EVENT_PRUNE_S,))
+            pruned = conn.execute("DELETE FROM events WHERE ts < ?",
+                                  (ts - _EVENT_PRUNE_S,)).rowcount > 0
             _last_prune = wall
+    # Keep the played_releases() memo in step (after the commit succeeded).
+    global _played_memo
+    if pruned:
+        _played_memo = None
+    elif _played_memo is not None and kind in _HEARD_KINDS and rel:
+        _played_memo[1].add(rel)
 
 
 @_locked
@@ -456,7 +489,8 @@ def engagement(now=None, half_life_days: float = _ENGAGE_HALFLIFE_DAYS) -> dict:
 
     Returns ``{"genre": {genre_id: score}, "artist": {artist_lower: score},
     "tag": {tag: score}, "downloaded": [release_url, ...], "played": [...],
-    "seeds": [{item_id, item_type, band_id, release_url, score}, ...],
+    "seeds": [{item_id, item_type, band_id, release_url, artist, score}, ...],
+    "skip": {artist_lower: recency-decayed count of quick skips},
     "n": int, "strong_n": int}``. ``seeds`` are releases with a clearly
     positive net signal (download/like/playlist/complete) that carry a Bandcamp
     id — the recommender uses them like collection items. Scores may be
@@ -470,66 +504,148 @@ def engagement(now=None, half_life_days: float = _ENGAGE_HALFLIFE_DAYS) -> dict:
     seen_dl: set = set()
     played: set = set()   # releases the user has already heard (any play/skip)
     tag: dict = {}
-    rel_score: dict = {}  # release_url -> [score, item_id, item_type, band_id]
+    skip: dict = {}       # artist -> decayed number of quick skips
+    rel_score: dict = {}  # release_url -> [score, item_id, item_type, band_id, artist]
     strong_n = 0
     n = 0
+    weights = _EVENT_WEIGHTS
+    strong = frozenset(_STRONG_KINDS)
+    heard_kinds = frozenset(("play", "complete", "skip"))
     try:
-        rows = connect().execute(
+        # Plain tuples (no sqlite3.Row) streamed from the cursor: this scans
+        # every retained event, so skip the per-row Row objects and the
+        # fetchall() list (~100k rows for a heavy user).
+        cur = connect().cursor()
+        cur.row_factory = None
+        cur.execute(
             "SELECT ts, kind, release_url, artist, genre_id, item_id, item_type,"
             " band_id, tags FROM events"
-        ).fetchall()
+        )
     except sqlite3.Error as e:
         log.warning("store: engagement query failed: %s", e)
-        rows = []
-    for r in rows:
-        n += 1
-        w = _EVENT_WEIGHTS.get(r["kind"], 0.0)
-        if not w:
-            continue
-        decay = 0.5 ** ((ts_now - r["ts"]) / hl) if hl > 0 else 1.0
-        val = w * decay
-        gid = r["genre_id"]
-        if gid is not None:
-            genre[gid] = genre.get(gid, 0.0) + val
-        a = (r["artist"] or "").strip().lower()
-        if a:
-            artist[a] = artist.get(a, 0.0) + val
-        for tg in (r["tags"] or "").split(","):
-            if tg:
-                tag[tg] = tag.get(tg, 0.0) + val
-        ru = r["release_url"]
-        if ru and r["kind"] not in ("play",):
-            rs = rel_score.setdefault(ru, [0.0, None, None, None])
-            rs[0] += val
-            if r["item_id"]:
-                rs[1], rs[2] = r["item_id"], r["item_type"] or rs[2] or "a"
-                rs[3] = r["band_id"] or rs[3]
-        if r["kind"] in _STRONG_KINDS:
-            strong_n += 1
-        if r["kind"] == "download" and r["release_url"] and \
-                r["release_url"] not in seen_dl:
-            seen_dl.add(r["release_url"])
-            downloaded.append(r["release_url"])
-        if r["kind"] in ("play", "complete", "skip") and r["release_url"]:
-            played.add(r["release_url"])
+        cur = ()
+    try:
+        for ts, kind, ru, a, gid, item_id, item_type, band_id, tags in cur:
+            n += 1
+            w = weights.get(kind, 0.0)
+            if not w:
+                continue
+            decay = (0.5 ** ((ts_now - ts) / hl)) if hl > 0 else 1.0
+            val = w * decay
+            if gid is not None:
+                genre[gid] = genre.get(gid, 0.0) + val
+            a_disp = a.strip() if isinstance(a, str) else ""
+            if a_disp:
+                al = a_disp.lower()
+                artist[al] = artist.get(al, 0.0) + val
+                if kind == "skip":
+                    skip[al] = skip.get(al, 0.0) + decay
+            if tags:
+                for tg in tags.split(","):
+                    if tg:
+                        tag[tg] = tag.get(tg, 0.0) + val
+            if ru and kind != "play":
+                rs = rel_score.get(ru)
+                if rs is None:
+                    rs = rel_score[ru] = [0.0, None, None, None, None]
+                rs[0] += val
+                if item_id:
+                    rs[1], rs[2] = item_id, item_type or rs[2] or "a"
+                    rs[3] = band_id or rs[3]
+                if a_disp and not rs[4]:
+                    rs[4] = a_disp
+            if kind in strong:
+                strong_n += 1
+            if ru:
+                if kind == "download" and ru not in seen_dl:
+                    seen_dl.add(ru)
+                    downloaded.append(ru)
+                elif kind in heard_kinds:
+                    played.add(ru)
+    except sqlite3.Error as e:   # e.g. the DB file vanished mid-scan
+        log.warning("store: engagement scan failed: %s", e)
+    finally:
+        if cur:
+            cur.close()
     seeds = sorted(
         ({"release_url": u, "score": v[0], "item_id": v[1], "item_type": v[2],
-          "band_id": v[3]} for u, v in rel_score.items() if v[0] >= 0.9 and v[1]),
+          "band_id": v[3], "artist": v[4]}
+         for u, v in rel_score.items() if v[0] >= 0.9 and v[1]),
         key=lambda d: d["score"], reverse=True)
     return {"genre": genre, "artist": artist, "tag": tag, "downloaded": downloaded,
-            "played": list(played), "seeds": seeds, "n": n, "strong_n": strong_n}
+            "played": list(played), "seeds": seeds, "skip": skip, "n": n,
+            "strong_n": strong_n}
 
 
 @_locked
+def strong_count() -> int:
+    """Number of deliberate ("strong") events — the same value as
+    ``engagement()["strong_n"]`` but from one indexed COUNT instead of a full
+    scan, so callers can build a cache key without aggregating everything."""
+    try:
+        row = connect().execute(
+            "SELECT COUNT(*) FROM events WHERE kind IN (%s)"
+            % ",".join("?" * len(_STRONG_KINDS)), _STRONG_KINDS).fetchone()
+    except sqlite3.Error as e:
+        log.warning("store: strong_count query failed: %s", e)
+        return 0
+    return int(row[0]) if row else 0
+
+
+# played_releases() memo: (connection it was read from, set of URLs). Kept
+# current incrementally by record_event; dropped whenever rows are deleted
+# (retention prune) or the connection changes. Saves a DISTINCT scan (~20 ms
+# per 30k plays on a Mac, several times that on a phone) per search request.
+_played_memo: Optional[tuple] = None
+_HEARD_KINDS = ("play", "complete", "skip")
+
+
+@_locked
+@_locked
+def mark_ff_seen(urls, now: Optional[float] = None) -> int:
+    """Record that these Free Finds releases were on screen. Returns rows written."""
+    ts = float(now) if now is not None else time.time()
+    clean = list(dict.fromkeys(u for u in (urls or []) if isinstance(u, str)
+                               and u.startswith(("http://", "https://")) and len(u) <= 2048))[:500]
+    if not clean:
+        return 0
+    connect()
+    with _tx() as c:
+        c.executemany("INSERT INTO ff_seen(url, first, last, n) VALUES (?, ?, ?, 1) "
+                      "ON CONFLICT(url) DO UPDATE SET last = excluded.last, n = n + 1",
+                      [(u, ts, ts) for u in clean])
+    return len(clean)
+
+
+def ff_seen_urls(before: Optional[float] = None) -> set:
+    """Free Finds releases seen (optionally only those last seen before `before`)."""
+    conn = connect()
+    try:
+        if before is None:
+            rows = conn.execute("SELECT url FROM ff_seen").fetchall()
+        else:
+            rows = conn.execute("SELECT url FROM ff_seen WHERE last < ?", (float(before),)).fetchall()
+    except sqlite3.Error as e:
+        log.warning("store: ff_seen query failed: %s", e)
+        return set()
+    return {r[0] for r in rows}
+
+
 def played_releases() -> list:
     """Distinct release URLs the user has already heard (any play/skip). Light
     query used to seed the UI's 'don't replay' filter on startup."""
+    global _played_memo
+    conn = connect()
+    if _played_memo is not None and _played_memo[0] is conn:
+        return list(_played_memo[1])
     try:
-        rows = connect().execute(
+        rows = conn.execute(
             "SELECT DISTINCT release_url FROM events "
             "WHERE kind IN ('play','complete','skip') AND release_url <> ''"
         ).fetchall()
     except sqlite3.Error as e:
         log.warning("store: played_releases query failed: %s", e)
         return []
-    return [r[0] for r in rows if r[0]]
+    urls = [r[0] for r in rows if r[0]]
+    _played_memo = (conn, set(urls))
+    return urls

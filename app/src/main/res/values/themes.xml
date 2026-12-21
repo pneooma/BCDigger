@@ -5,5 +5,9 @@
         <item name="android:navigationBarColor">@color/bcd_bg</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:windowLightStatusBar">false</item>
+        <!-- Android 12+ system splash: app icon on the app background, held by
+             MainActivity until the UI is up (or a short max), then faded out. -->
+        <item name="android:windowSplashScreenBackground">@color/bcd_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
     </style>
 </resources>

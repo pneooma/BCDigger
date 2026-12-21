@@ -16,10 +16,9 @@ Examples:
 """
 from __future__ import annotations
 
-import argparse
-import csv
 import email.utils
 import html
+import http.client
 import json
 import re
 import sys
@@ -86,25 +85,83 @@ def _headers(cookie: str | None = None, extra: dict | None = None) -> dict:
 
 
 class _RateLimiter:
-    """Min-interval throttle shared across all bandcamp_bot HTTP calls.
-    Guarantees >= 1/rate seconds between requests; thread-safe so the
-    feed builder's background threads don't hammer Bandcamp at once."""
+    """Min-interval throttle shared by ALL of the app's Bandcamp traffic (api.py uses
+    this same instance). Thread-safe.
+
+    Two refinements keep what the user just tapped responsive when Bandcamp starts
+    throttling (HTTP 429), which bulk price checks easily trigger:
+
+    * Shared cool-down — a 429 on any thread pauses every thread (Retry-After, else
+      2 s doubling to 60 s on consecutive 429s; reset by the next success), instead
+      of each thread retrying on its own and prolonging the block.
+    * Priority — requests made inside ``background()`` (bulk price checks) go at half
+      the rate and step aside for ~1 s whenever a foreground request ran recently.
+    """
     def __init__(self, rate: float = 2.0):
+        import threading
         self.min_interval = 1.0 / rate if rate > 0 else 0.0
         self._next_allowed = 0.0
-        import threading
         self._lock = threading.Lock()
+        self._cool_until = 0.0
+        self._strikes = 0
+        self._last_fg = -1e9
 
     def acquire(self) -> None:
         if self.min_interval <= 0:
             return
-        with self._lock:
-            now = time.monotonic()
-            wait = self._next_allowed - now
-            if wait > 0:
-                time.sleep(wait)
+        bg = getattr(_PRIO, "bg", 0) > 0
+        while True:
+            with self._lock:
                 now = time.monotonic()
-            self._next_allowed = now + self.min_interval
+                gate = max(self._next_allowed, self._cool_until)
+                if bg:
+                    gate = max(gate, self._last_fg + 1.0)   # let the user's request go first
+                if gate <= now:
+                    self._next_allowed = now + self.min_interval * (2 if bg else 1)
+                    if not bg:
+                        self._last_fg = now
+                    return
+                wait = gate - now
+            time.sleep(min(wait, 0.5))   # re-check: a cool-down or fg request may move the gate
+
+    def note_throttle(self, retry_after=None) -> None:
+        """A 429 from Bandcamp: pause everyone."""
+        with self._lock:
+            self._strikes += 1
+            delay = min(60.0, 2.0 * (2 ** (self._strikes - 1)))
+            try:
+                if retry_after:
+                    delay = min(60.0, max(delay, float(retry_after)))
+            except (TypeError, ValueError):
+                pass
+            self._cool_until = max(self._cool_until, time.monotonic() + delay)
+
+    def note_ok(self) -> None:
+        if self._strikes:
+            with self._lock:
+                self._strikes = 0
+
+
+import threading as _threading
+from contextlib import contextmanager as _contextmanager
+_PRIO = _threading.local()
+
+
+@_contextmanager
+def background():
+    """Mark this thread's Bandcamp requests as background (bulk) work."""
+    _PRIO.bg = getattr(_PRIO, "bg", 0) + 1
+    try:
+        yield
+    finally:
+        _PRIO.bg -= 1
+
+
+def _retry_after(e) -> "str | None":
+    try:
+        return e.headers.get("Retry-After") if e.headers else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ~2 req/s: polite to Bandcamp's undocumented endpoints; backoff handles bursts.
@@ -124,6 +181,12 @@ def _backoff(attempt: int, http_err: "urllib.error.HTTPError | None" = None) -> 
     time.sleep(delay)
 
 
+# Network failures worth retrying. A timeout or reset while READING the body
+# surfaces as TimeoutError / ConnectionError / IncompleteRead, not URLError.
+_TRANSIENT = (urllib.error.URLError, TimeoutError, ConnectionError,
+              http.client.IncompleteRead)
+
+
 def _post_json(url: str, payload: dict, timeout: int = 30,
                cookie: str | None = None) -> dict:
     data = json.dumps(payload).encode("utf-8")
@@ -136,13 +199,17 @@ def _post_json(url: str, payload: dict, timeout: int = 30,
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                out = json.loads(resp.read().decode("utf-8"))
+            _LIMITER.note_ok()
+            return out
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                _LIMITER.note_throttle(_retry_after(e))
             if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
                 _backoff(attempt, e)
                 continue
             raise
-        except urllib.error.URLError:
+        except _TRANSIENT:
             if attempt < MAX_HTTP_TRIES - 1:
                 _backoff(attempt)
                 continue
@@ -155,13 +222,17 @@ def _get_text(url: str, timeout: int = 30, cookie: str | None = None) -> str:
         req = urllib.request.Request(url, headers=_headers(cookie))
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", errors="replace")
+                out = resp.read().decode("utf-8", errors="replace")
+            _LIMITER.note_ok()
+            return out
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                _LIMITER.note_throttle(_retry_after(e))
             if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
                 _backoff(attempt, e)
                 continue
             raise
-        except urllib.error.URLError:
+        except _TRANSIENT:
             if attempt < MAX_HTTP_TRIES - 1:
                 _backoff(attempt)
                 continue
@@ -344,7 +415,9 @@ def _parse_result(r: dict) -> Release:
     (item_url, band_name, featured_track.stream_url). Both are accepted.
     """
     g = lambda *ks: next((r.get(k) for k in ks if r.get(k) is not None), None)  # noqa: E731
-    price = r.get("price") or {}
+    dct = lambda v: v if isinstance(v, dict) else {}  # noqa: E731
+    sv = lambda v: v.strip() if isinstance(v, str) else ""  # noqa: E731
+    price = dct(r.get("price"))
     amount = price.get("amount")
     # amount is in cents; None means no price info -> treat as unknown (skip later)
     min_price = (amount / 100.0) if isinstance(amount, (int, float)) else float("nan")
@@ -352,19 +425,24 @@ def _parse_result(r: dict) -> Release:
         min_price = 0.0
     # Preview: new shape carries a playable track in playerData; old shape in
     # featured_track.
-    pd = r.get("playerData") or {}
-    ft = r.get("featured_track") or {}
+    pd = dct(r.get("playerData"))
+    ft = dct(r.get("featured_track"))
     stream = pd.get("streamUrl") or ft.get("stream_url")
     feat_title = pd.get("title") or ft.get("title") or ""
-    raw_date = g("releaseDate", "release_date") or ""
-    img = g("primaryImage", "primary_image") or {}
+    raw_date = g("releaseDate", "release_date")
+    raw_date = raw_date if isinstance(raw_date, str) else ""
+    img = dct(g("primaryImage", "primary_image"))
+    url = g("itemUrl", "item_url")
+    band_url = g("bandUrl", "band_url")
     return Release(
-        title=(r.get("title") or "").strip(),
-        artist=(g("albumArtist", "bandName", "band_name", "album_artist") or "").strip(),
-        url=_strip_q(g("itemUrl", "item_url")),
-        label_url=_strip_q(g("bandUrl", "band_url")),
+        title=sv(r.get("title")),
+        # first NON-EMPTY name: albumArtist is "" / null on most single-artist releases
+        artist=next((sv(r.get(k)) for k in ("albumArtist", "bandName", "band_name",
+                                             "album_artist") if sv(r.get(k))), ""),
+        url=_strip_q(url if isinstance(url, str) else ""),
+        label_url=_strip_q(band_url if isinstance(band_url, str) else ""),
         genre_id=g("bandGenreId", "band_genre_id"),
-        location=(g("bandLocation", "band_location") or "").strip(),
+        location=sv(g("bandLocation", "band_location")),
         release_date=raw_date.split(" ")[0],
         year=_parse_year(raw_date),
         track_count=g("trackCount", "track_count"),
@@ -464,9 +542,22 @@ def discover(
         print("", file=sys.stderr)
 
 
+_SKIP_SEP = "|skip="
+
+
+def _split_cursor(cursor):
+    """("<discover cursor>", n_results_to_skip) from a search_page cursor."""
+    cursor = cursor or "*"
+    base, sep, n = str(cursor).rpartition(_SKIP_SEP)
+    if sep and n.isdigit():
+        return base or "*", int(n)
+    return cursor, 0
+
+
 def search_page(tags, slice_, category_id=0, max_results=60, free_only=True,
                 cookie=None, cursor="*", page_size=PAGE_SIZE,
-                geoname_id: int | None = None, max_pages: int = MAX_SCAN_PAGES):
+                geoname_id: int | None = None, max_pages: int = MAX_SCAN_PAGES,
+                errors: list | None = None):
     """Return (releases, next_cursor): gather up to max_results free releases
     starting at `cursor`. next_cursor is None when the listing is exhausted, or
     a token to pass back in to continue paginating from where this left off.
@@ -477,10 +568,22 @@ def search_page(tags, slice_, category_id=0, max_results=60, free_only=True,
     when None it is omitted and behavior is unchanged.
 
     `max_pages` bounds how deep one call paginates (default MAX_SCAN_PAGES);
-    higher surfaces more free from sparse genres at the cost of more requests."""
+    higher surfaces more free from sparse genres at the cost of more requests.
+
+    When `max_results` is reached part-way through a page, the returned cursor
+    points back at THAT page plus how many of its results were consumed
+    ("<cursor>|skip=N"), so the next call resumes mid-page instead of silently
+    dropping the rest of it.
+
+    Interrupted scans: when a request fails (network / HTTP / bad payload)
+    the scan stops WITHOUT raising and next_cursor is the cursor to RETRY
+    FROM (the page that failed, with its "|skip=N" if any) rather than None,
+    so None always means "genuinely exhausted". If `errors` is a list, the
+    error message is appended to it so callers can tell the two apart."""
     rels = []
     seen = set()
     pages = 0
+    cursor, skip = _split_cursor(cursor)
     while len(rels) < max_results:
         payload = {
             "category_id": category_id,
@@ -492,25 +595,33 @@ def search_page(tags, slice_, category_id=0, max_results=60, free_only=True,
         }
         if isinstance(geoname_id, int) and geoname_id > 0:
             payload["geoname_id"] = geoname_id
+        err = None
         try:
             data = _post_json(DISCOVER_URL, payload, cookie=cookie)
         except urllib.error.HTTPError as e:
-            # A real network/rate-limit error, not genuine end-of-data — log it
-            # (matching discover()'s style) so callers can tell them apart.
-            print(f"[!] search_page API HTTP {e.code}: {e.reason}", file=sys.stderr)
-            cursor = None
-            break
+            # A real network/rate-limit error, not genuine end-of-data.
+            err = f"Bandcamp HTTP {e.code}: {e.reason}"
         except Exception as e:  # noqa: BLE001
-            print(f"[!] search_page API error: {e}", file=sys.stderr)
-            cursor = None
+            err = f"Bandcamp request failed: {e}"
+        if err is not None:
+            print(f"[!] search_page {err}", file=sys.stderr)
+            if isinstance(errors, list):
+                errors.append(err)
+            # Retry from the page that failed (keeping any mid-page skip).
+            cursor = f"{cursor or '*'}{_SKIP_SEP}{skip}" if skip else (cursor or "*")
             break
         pages += 1
-        results = data.get("results") or []
-        if not results:
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list) or not results:
             cursor = None
             break
         hit_max = False
-        for r in results:
+        stop_at = len(results)
+        for idx, r in enumerate(results):
+            if idx < skip:          # consumed by the previous call
+                continue
+            if not isinstance(r, dict):
+                continue
             rel = _parse_result(r)
             if rel.min_price != rel.min_price:  # NaN -> no price info
                 continue
@@ -522,7 +633,12 @@ def search_page(tags, slice_, category_id=0, max_results=60, free_only=True,
             rels.append(rel)
             if len(rels) >= max_results:
                 hit_max = True
+                stop_at = idx + 1
                 break
+        skip = 0
+        if hit_max and stop_at < len(results):
+            cursor = f"{cursor or '*'}{_SKIP_SEP}{stop_at}"   # resume mid-page
+            break
         new_cursor = data.get("cursor")
         if not new_cursor or new_cursor == cursor:
             cursor = None
@@ -550,6 +666,11 @@ _BAND_CURRENCY_RE = re.compile(r'data-band-currency="([A-Za-z]{3})"')
 
 
 def release_free_status(url: str, cookie: str | None = None) -> dict:
+    with background():
+        return _release_free_status(url, cookie)
+
+
+def _release_free_status(url: str, cookie: str | None = None) -> dict:
     """Read a release page's embedded album data and report its price status.
 
     Returns ``{"free": bool|None, "price": float|None, "nyp": bool,
@@ -668,6 +789,7 @@ def output(rels: list[Release], fmt: str, show_verify: bool) -> None:
     if fmt == "json":
         print(json.dumps([asdict(r) for r in rels], indent=2, ensure_ascii=False))
     elif fmt == "csv":
+        import csv   # CLI-only: kept out of the app's import path
         w = csv.writer(sys.stdout)
         cols = [
             "artist", "title", "url", "location", "release_date",
@@ -687,6 +809,7 @@ def output(rels: list[Release], fmt: str, show_verify: bool) -> None:
 # CLI
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
+    import argparse   # CLI-only: kept out of the app's (startup) import path
     p = argparse.ArgumentParser(
         description="Find free & name-your-price releases on Bandcamp.",
         formatter_class=argparse.RawDescriptionHelpFormatter,

@@ -16,6 +16,7 @@ raise; failures come back as ``{"ok": False, "error": ...}``.
 """
 from __future__ import annotations
 
+import collections
 import email.utils
 import http.client
 import math
@@ -143,7 +144,11 @@ def _bandcamp_feed(cookie: str, fan_id, days: int, max_pages: int, now: float):
             oldest = float(st.get("oldest_story_date"))
         except (TypeError, ValueError):
             oldest = None
-        if not entries or not oldest or oldest == older or oldest < cutoff:
+        # Stop when the cursor doesn't move further back: comparing the float
+        # `oldest` with the int we sent (`older`) never matched for fractional
+        # stamps, so a stuck cursor re-fetched the same page max_pages times.
+        if not entries or not oldest or oldest < cutoff or \
+                (older is not None and int(oldest) >= older):
             break
         older = int(oldest)
     return releases, picks
@@ -212,9 +217,12 @@ def _dedupe_releases(tracks: list, merge_reasons: bool = False) -> list:
 # Band-page scrapes are slow (a full HTML GET each) and band ids never change,
 # so memoize per canonical artist URL for the life of the process. Misses are
 # remembered for a while too (a page with no id won't grow one), but network
-# errors are NOT cached so a transient failure is retried next time.
-_BAND_ID_CACHE: dict = {}          # canonical url -> (band_id | None, stored_at)
+# errors are NOT cached so a transient failure is retried next time. Bounded
+# (LRU) so a long session browsing thousands of artists can't grow it forever.
+_BAND_ID_CACHE: collections.OrderedDict = collections.OrderedDict()
+#                                    canonical url -> (band_id | None, stored_at)
 _BAND_ID_MISS_TTL = 6 * 3600
+_BAND_ID_MAX = 2000
 _BAND_ID_LOCK = threading.Lock()
 
 
@@ -228,6 +236,8 @@ def resolve_band_id(artist_url: str, cookie: str | None = None):
     key = _norm_url(base) or base.lower()
     with _BAND_ID_LOCK:
         hit = _BAND_ID_CACHE.get(key)
+        if hit is not None:
+            _BAND_ID_CACHE.move_to_end(key)
     if hit is not None:
         bid, at = hit
         if bid is not None or time.time() - at < _BAND_ID_MISS_TTL:
@@ -247,6 +257,9 @@ def resolve_band_id(artist_url: str, cookie: str | None = None):
             break
     with _BAND_ID_LOCK:
         _BAND_ID_CACHE[key] = (bid, time.time())
+        _BAND_ID_CACHE.move_to_end(key)
+        while len(_BAND_ID_CACHE) > _BAND_ID_MAX:
+            _BAND_ID_CACHE.popitem(last=False)
     return bid
 
 

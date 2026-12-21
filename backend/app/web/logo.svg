@@ -1,53 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#22d3a6"/>
-      <stop offset="0.55" stop-color="#15a3c4"/>
-      <stop offset="1" stop-color="#0e6f93"/>
-    </linearGradient>
-    <linearGradient id="disc" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#10141b"/>
-      <stop offset="1" stop-color="#222a36"/>
-    </linearGradient>
-    <linearGradient id="crate" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1b2532"/>
-      <stop offset="1" stop-color="#0b0f16"/>
-    </linearGradient>
-    <filter id="sh" x="-25%" y="-25%" width="150%" height="150%">
-      <feDropShadow dx="0" dy="14" stdDeviation="22" flood-color="#000" flood-opacity="0.28"/>
-    </filter>
-  </defs>
-
-  <!-- squircle background (macOS-style rounded app tile) -->
-  <rect x="64" y="64" width="896" height="896" rx="210" ry="210" fill="url(#bg)"/>
-
-  <!-- vinyl record being dug up out of the crate (crate-digging) -->
-  <g filter="url(#sh)">
-    <circle cx="512" cy="388" r="210" fill="url(#disc)"/>
-    <circle cx="512" cy="388" r="210" fill="none" stroke="#2bd4a3" stroke-width="10" opacity="0.5"/>
-    <circle cx="512" cy="388" r="150" fill="none" stroke="#ffffff" stroke-width="4" opacity="0.12"/>
-    <circle cx="512" cy="388" r="116" fill="none" stroke="#ffffff" stroke-width="4" opacity="0.08"/>
-    <circle cx="512" cy="388" r="58" fill="#2bd4a3"/>
-    <circle cx="512" cy="388" r="18" fill="#10141b"/>
-  </g>
-
-  <!-- crate front (hides the lower half of the disc) -->
-  <g filter="url(#sh)">
-    <!-- opening lip / rim -->
-    <rect x="248" y="556" width="528" height="44" rx="22" fill="#2bd4a3"/>
-    <!-- box -->
-    <path d="M300 588 h424 a46 46 0 0 1 46 46 v150 a46 46 0 0 1 -46 46 h-424 a46 46 0 0 1 -46 -46 v-150 a46 46 0 0 1 46 -46 Z" fill="url(#crate)"/>
-    <!-- record sleeve dividers peeking up inside the crate -->
-    <g stroke="#ffffff" stroke-width="9" opacity="0.16" stroke-linecap="round">
-      <line x1="364" y1="612" x2="364" y2="788"/>
-      <line x1="448" y1="612" x2="448" y2="788"/>
-      <line x1="576" y1="612" x2="576" y2="788"/>
-      <line x1="660" y1="612" x2="660" y2="788"/>
-    </g>
-    <!-- horizontal crate slats -->
-    <g stroke="#2bd4a3" stroke-width="9" opacity="0.34" stroke-linecap="round">
-      <line x1="300" y1="676" x2="724" y2="676"/>
-      <line x1="300" y1="740" x2="724" y2="740"/>
-    </g>
-  </g>
+  <!-- Bandcamp Digger: a record dug out of a slanted sleeve with a waveform. Generated with the Android launcher icon. -->
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#16202B"/><stop offset="1" stop-color="#090C11"/></linearGradient><linearGradient id="disc" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#303B4A"/><stop offset="1" stop-color="#10151C"/></linearGradient><linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="37.0" y1="57.0" x2="75.0" y2="77.0"><stop offset="0" stop-color="#4CC3E0"/><stop offset="1" stop-color="#1A86BE"/></linearGradient></defs>
+  <clipPath id="tile"><rect x="64" y="64" width="896" height="896" rx="210" ry="210"/></clipPath>
+  <g clip-path="url(#tile)"><g transform="translate(-160.000,-160.000) scale(12.44444)">
+    <rect width="108" height="108" fill="url(#bg)"/><circle cx="56.0" cy="43.0" r="19.0" fill="url(#disc)"/><circle cx="56.0" cy="43.0" r="18.4" fill="none" stroke="#2BD4A3" stroke-opacity=".55" stroke-width="1.1"/><circle cx="56.0" cy="43.0" r="15.2" fill="none" stroke="#2C3542" stroke-width=".8"/><circle cx="56.0" cy="43.0" r="12.2" fill="none" stroke="#2C3542" stroke-width=".8"/><circle cx="56.0" cy="43.0" r="7" fill="#2BD4A3"/><circle cx="56.0" cy="43.0" r="1.7" fill="#090C11"/><path fill="#000" fill-opacity=".35" d="M36.70,55.60 L81.50,55.60 L81.00,57.00 L36.20,57.00 Z"/><path fill="url(#blue)" d="M37.00,57.00 L81.00,57.00 L75.00,77.00 L31.00,77.00 Z"/><path fill="#fff" fill-opacity=".94" d="M40.50,64.50 L42.90,64.50 L41.40,69.50 L39.00,69.50 ZM45.40,62.50 L47.80,62.50 L45.10,71.50 L42.70,71.50 ZM50.45,60.00 L52.85,60.00 L48.65,74.00 L46.25,74.00 ZM54.15,62.00 L56.55,62.00 L53.55,72.00 L51.15,72.00 ZM59.35,59.00 L61.75,59.00 L56.95,75.00 L54.55,75.00 ZM62.45,63.00 L64.85,63.00 L62.45,71.00 L60.05,71.00 ZM67.35,61.00 L69.75,61.00 L66.15,73.00 L63.75,73.00 ZM70.60,64.50 L73.00,64.50 L71.50,69.50 L69.10,69.50 Z"/>
+  </g></g>
 </svg>

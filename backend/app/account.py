@@ -183,6 +183,17 @@ def fetch_identity(cookie: str) -> dict:
     return ident
 
 
+def _is_bandcamp(url: str) -> bool:
+    import urllib.parse
+    try:
+        p = urllib.parse.urlparse(str(url))
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return False
+    return p.scheme in ("http", "https") and (host == "bandcamp.com"
+                                              or host.endswith(".bandcamp.com"))
+
+
 def fetch_crumbs(cookie: str, fan_url: str | None = None) -> dict:
     """The per-action anti-CSRF crumb map for this session.
 
@@ -194,8 +205,8 @@ def fetch_crumbs(cookie: str, fan_url: str | None = None) -> dict:
     """
     import html as _html
     for url in (fan_url, "https://bandcamp.com/"):
-        if not url:
-            continue
+        if not url or not _is_bandcamp(url):
+            continue                   # never send the session cookie off Bandcamp
         try:
             page = bot._get_text(url, cookie=cookie)
         except Exception:  # noqa: BLE001 — best effort
@@ -242,8 +253,12 @@ def _post_cb(action: str, fields: dict, cookie: str, crumb: str | None,
             crumb = body["crumb"]
             continue
         break
+    # An explicit {"ok": false} / {"success": false} is a refusal even without
+    # an "error" key (it used to fall through to the "no error -> ok" branch).
     if isinstance(body, dict) and (body.get("ok") is True or body.get("success") is True
-                                   or (body and not body.get("error"))):
+                                   or (body and not body.get("error")
+                                       and body.get("ok") is not False
+                                       and body.get("success") is not False)):
         return {"ok": True}
     err = (body.get("error_message") or body.get("error")) if isinstance(body, dict) else None
     if err is True:
@@ -288,7 +303,11 @@ def save_session(cookie_header: str, crumb: str | None, identity: dict) -> None:
     tmp_path = SESSION_PATH + ".tmp"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        while view:                    # os.write may write only part of the buffer
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
     finally:
         os.close(fd)
     # If the temp file pre-existed with looser bits, O_CREAT won't tighten them;

@@ -9,8 +9,14 @@ from java import jclass
 _Native = jclass("com.pneooma.bandcampdigger.NativeBridge")
 
 SUPPORT_DIR = os.path.join(str(_Native.filesDir()), "BandcampBot")
-DOWNLOAD_DIR = "/storage/emulated/0/Download/BandcampDigger downloads"
-OLD_DOWNLOAD_DIR = "/storage/emulated/0/Download/Bandcamp Digger"
+# The public Download/ folder of *this* user (/storage/emulated/0 for the owner,
+# /storage/emulated/10 etc. for secondary users / work profiles).
+try:
+    _DL_ROOT = str(_Native.downloadsDir()) or "/storage/emulated/0/Download"
+except Exception:  # noqa: BLE001
+    _DL_ROOT = "/storage/emulated/0/Download"
+DOWNLOAD_DIR = os.path.join(_DL_ROOT, "BandcampDigger downloads")
+OLD_DOWNLOAD_DIR = os.path.join(_DL_ROOT, "Bandcamp Digger")
 
 
 def _migrate_download_dir():
@@ -76,7 +82,10 @@ os.environ["BCD_DOWNLOAD_DIR"] = DOWNLOAD_DIR
 os.makedirs(SUPPORT_DIR, exist_ok=True)
 
 _started = False
-_lock = threading.Lock()
+_bound = None
+# Re-entrant: start() holds it while calling _load(); set_session()/account()
+# (login thread) must not run _load() concurrently with the service's start().
+_lock = threading.RLock()
 _entry = None
 
 
@@ -94,6 +103,11 @@ def _download_dir_ok():
 
 
 def _load():
+    with _lock:
+        return _load_locked()
+
+
+def _load_locked():
     global _entry
     if _entry is None:
         _migrate_download_dir()
@@ -114,11 +128,20 @@ def _load():
     return _entry
 
 
+def prewarm():
+    """Process start (background thread): import the backend so start() is quick.
+    Failures are left for start() to report."""
+    try:
+        _load()
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
 def start(port=8777):
-    global _started
+    global _started, _bound
     with _lock:
         if _started:
-            return port
+            return _bound or port
         entry = _load()
         try:
             bound = entry.start(port)
@@ -126,6 +149,7 @@ def start(port=8777):
             traceback.print_exc()
             raise
         _started = True
+        _bound = bound
         print("[bcd_android] backend on port", bound, file=sys.stderr)
         return bound
 
@@ -143,3 +167,31 @@ def logout():
 def account():
     import json
     return json.dumps(_load().account())
+
+
+def busy():
+    """C3: {"downloading": bool, "count": int} for the Android service (polled every
+    ~15 s). Cheap and side-effect free: it only looks at the downloader if the
+    backend already imported it, and tolerates an older downloader without
+    active_count()."""
+    import json
+    n = 0
+    try:
+        dl = sys.modules.get("downloader") or sys.modules.get("app.downloader")
+        fn = getattr(dl, "active_count", None) if dl is not None else None
+        if fn is not None:
+            n = int(fn() or 0)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        n = 0
+    return json.dumps({"downloading": n > 0, "count": n})
+
+
+def bccart_prepare(payload):
+    """C8: resolve the in-app cart items (JSON {"name","items"}) into exact Bandcamp
+    cart entries {"ok","items":[{item_type,item_id,band_id,unit_price,...}],
+    "failed":[{title,error}]} for BandcampCartActivity. Network-bound (one page
+    fetch per item, rate-limited): call off the main thread."""
+    _load()   # puts backend/ and backend/app on sys.path
+    import bccart
+    return bccart.prepare_json(str(payload))

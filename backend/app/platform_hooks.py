@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 import threading
-import webbrowser
 
 IS_ANDROID: bool = os.environ.get("BCD_PLATFORM", "").strip().lower() == "android"
 _DARWIN = sys.platform == "darwin"
@@ -72,6 +71,7 @@ def _open_url_default(url: str) -> None:
     is the default we launch its binary directly so the page lands in the
     user's normal profile window; otherwise `open` is fine."""
     if not _DARWIN:
+        import webbrowser   # lazy: only the non-macOS fallback needs it
         webbrowser.open(url)
         return
     binary = _chrome_binary()
@@ -88,18 +88,25 @@ def _open_url_default(url: str) -> None:
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _run_open(args: list) -> bool:
+    """Run `open ...`; False (never raises) if it is missing, hangs or fails."""
+    try:
+        return subprocess.run(args, capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(f"{' '.join(args[:2])} failed: {e}")
+        return False
+
+
 def _reveal_default(path: str) -> bool:
     if not _DARWIN:
         return False
-    subprocess.run(["open", "-R", path], timeout=10)
-    return True
+    return _run_open(["open", "-R", path])
 
 
 def _open_folder_default(path: str) -> bool:
     if not _DARWIN:
         return False
-    subprocess.run(["open", path], timeout=10)
-    return True
+    return _run_open(["open", path])
 
 
 def _copy_text_default(text: str) -> bool:
@@ -131,18 +138,22 @@ def _secrets_load() -> dict:
 
 
 def _secrets_save(d: dict) -> bool:
+    path = _secrets_path()
+    tmp = path + ".tmp"
     try:
-        path = _secrets_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(d, f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         return True
-    except OSError as e:
+    except (OSError, TypeError, ValueError) as e:
         _log(f"secrets write failed: {e}")
+        try:   # don't leave a half-written secrets file behind
+            os.unlink(tmp)
+        except OSError:
+            pass
         return False
 
 
@@ -162,14 +173,33 @@ def _secret_get_default(account: str) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _security_quote(arg: str) -> str:
+    """Quote one argument for `security -i`'s line parser (double quotes,
+    backslash escapes). Raises ValueError for characters that would end the
+    command line early (newline / CR / NUL) — a value carrying one could
+    otherwise smuggle a second keychain command onto the next line."""
+    if any(c in arg for c in "\n\r\0"):
+        raise ValueError("control character in keychain argument")
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _secret_set_default(account: str, password: str) -> bool:
     if _DARWIN:
+        # Never put the password on argv (`security ... -w <pw>` is visible to
+        # every local process via ps). Instead run `security -i` and send the
+        # command on stdin, with the password hex-encoded (-X) so no quoting
+        # of its content is needed at all. security -i exits with the
+        # command's status, so the return code check is unchanged.
         try:
-            r = subprocess.run(["security", "add-generic-password", "-U", "-a", account,
-                                "-s", KEYCHAIN_SERVICE, "-w", password],
+            # (-X needs at least one byte; an empty password has nothing to hide.)
+            pw_arg = ("-X " + password.encode("utf-8").hex()) if password else '-w ""'
+            cmd = "add-generic-password -U -a %s -s %s %s\n" % (
+                _security_quote(account), _security_quote(KEYCHAIN_SERVICE), pw_arg)
+            r = subprocess.run(["security", "-i"], input=cmd,
                                capture_output=True, text=True, timeout=10)
             return r.returncode == 0
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError,
+                AttributeError, UnicodeError):
             return False
     with _SECRETS_LOCK:
         d = _secrets_load()

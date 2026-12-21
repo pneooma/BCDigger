@@ -12,6 +12,15 @@ import os
 import sys
 import urllib.request
 
+import tempfile
+
+# Never let a test reach the user's real data (~/Library/Application Support/...):
+# every app module resolves its support/download dirs from these, so point them at
+# a throwaway folder before anything from app/ is imported.
+_TMP = tempfile.mkdtemp(prefix="bcd-tests-")
+os.environ["BCD_SUPPORT_DIR"] = os.path.join(_TMP, "support")
+os.environ["BCD_DOWNLOAD_DIR"] = os.path.join(_TMP, "downloads")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "app")
 for _p in (APP, ROOT):

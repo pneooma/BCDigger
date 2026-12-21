@@ -70,6 +70,22 @@ class FakeHttp:
         return FakeResp(body, headers)
 
 
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_bytes(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def leftovers(folder):
+    """Temp files / dirs (any naming the downloader ever used) under `folder`."""
+    return [os.path.join(r, n) for r, ds, fs in os.walk(folder) for n in ds + fs
+            if n.endswith(".part") or ".bcd-" in n]
+
+
 def zip_bytes(names):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
@@ -128,14 +144,17 @@ class ParsingTests(unittest.TestCase):
 
 class RestartTests(unittest.TestCase):
     def test_unfinished_downloads_survive_a_restart(self):
-        cfg = {"downloads": {"email": "me@example.com"}}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = {"downloads": {"email": "me@example.com", "folder": tmp.name}}
 
         def save(k, v):
             cfg[k] = json.loads(json.dumps(v))       # like writing config.json
 
         def mk():
             return D.Downloader(lambda: cfg, save, lambda: None, http=FakeHttp(),
-                                kc_get=lambda a: "", kc_set=lambda a, p: True)
+                                kc_get=lambda a: "", kc_set=lambda a, p: True,
+                                cache_dir=os.path.join(tmp.name, ".cache"))
         m = mk()
         m._ensure_worker = lambda: None               # keep everything in the queue
         ids = m.enqueue([{"url": "https://a.bandcamp.com/album/one", "title": "One"},
@@ -162,19 +181,20 @@ class UnzipTests(unittest.TestCase):
     def test_album_kept_single_flattened_and_zip_slip_blocked(self):
         with tempfile.TemporaryDirectory() as d:
             zp = os.path.join(d, "A - Album.zip")
-            open(zp, "wb").write(zip_bytes(["01 one.wav", "02 two.wav", "cover.jpg"]))
+            write_bytes(zp, zip_bytes(["01 one.wav", "02 two.wav", "cover.jpg"]))
             out = D.unzip_release(zp, d)
             self.assertTrue(os.path.isdir(out))
             self.assertFalse(os.path.exists(zp))
             zp = os.path.join(d, "A - Single.zip")
-            open(zp, "wb").write(zip_bytes(["only.wav", "cover.jpg"]))
+            write_bytes(zp, zip_bytes(["only.wav", "cover.jpg"]))
             out = D.unzip_release(zp, d)
             self.assertEqual(out, os.path.join(d, "only.wav"))
             self.assertFalse(os.path.exists(os.path.join(d, "A - Single")))
             zp = os.path.join(d, "evil.zip")
-            open(zp, "wb").write(zip_bytes(["../escaped.wav", "ok.wav"]))
+            write_bytes(zp, zip_bytes(["../escaped.wav", "ok.wav"]))
             D.unzip_release(zp, d)
             self.assertFalse(os.path.exists(os.path.join(os.path.dirname(d), "escaped.wav")))
+            self.assertEqual(leftovers(d), [])
 
 
 class ManagerTests(unittest.TestCase):
@@ -220,7 +240,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(j["state"], "done")
         self.assertEqual(j["format"], "wav")
         self.assertTrue(j["file"].endswith("Some Artist - Dub.wav"))
-        self.assertEqual(open(j["file"], "rb").read(), b"RIFFdata")
+        self.assertEqual(read_bytes(j["file"]), b"RIFFdata")
         self.assertTrue(m.downloaded("https://artist.bandcamp.com/album/dub"))
         again = m._find(m.enqueue([{"url": "https://artist.bandcamp.com/album/dub"}])[0])
         self.assertEqual((again["state"], again["note"]), ("done", "already downloaded"))
@@ -294,7 +314,7 @@ class ManagerTests(unittest.TestCase):
         j = self.job(m)
         with self.assertRaises(D.DownloadError):
             m.process(j)
-        self.assertEqual([f for f in os.listdir(self.tmp.name) if f.endswith(".part")], [])
+        self.assertEqual(leftovers(self.tmp.name), [])
 
     def test_paid_is_refused(self):
         http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=8.0)})
@@ -321,7 +341,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(j["state"], "done", j.get("error"))
         self.assertTrue(j["lq"])
         self.assertEqual(os.path.basename(j["file"]), "[LQ] Some Artist - Deep Cut.mp3")
-        data = open(j["file"], "rb").read()
+        data = read_bytes(j["file"])
         self.assertTrue(data.startswith(b"ID3\x03"))
         self.assertTrue(data.endswith(b"\xff\xfbAUDIO"))
         self.assertIn("[LQ] Deep Cut".encode("utf-16-le"), data)
@@ -426,6 +446,414 @@ class ManagerTests(unittest.TestCase):
         err = D.inbox_error(Exception(b"[ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)"), "imap.gmail.com")
         self.assertIn("refused", err)
 
+
+class RobustnessTests(unittest.TestCase):
+    """Fixes from the backend review: partial files, wrong matches, lost links."""
+    setUp, tearDown = ManagerTests.setUp, ManagerTests.tearDown
+    mgr, job = ManagerTests.mgr, ManagerTests.job
+
+    def test_corrupt_zip_leaves_no_half_extracted_folder(self):
+        zp = os.path.join(self.tmp.name, "Broken.zip")
+        good = zip_bytes(["01 a.wav", "02 b.wav"])
+        i = good.rfind(b"RIFF....WAVE")              # corrupt the 2nd member: CRC error
+        with open(zp, "wb") as f:                    # after the 1st was extracted
+            f.write(good[:i] + b"XXXX" + good[i + 4:])
+        with self.assertRaises(Exception):
+            D.unzip_release(zp, self.tmp.name)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "Broken")))
+        self.assertTrue(os.path.exists(zp))            # the download itself is kept
+        self.assertEqual(leftovers(self.tmp.name), [])
+
+    def test_local_hq_file_needs_a_real_title_match(self):
+        rel = "https://artist.bandcamp.com/album/dub"
+        f2 = os.path.join(self.tmp.name, "A - Dub - 02 Deep Cut.wav")
+        with open(f2, "wb") as f:
+            f.write(b"RIFF")
+        self.cfg["download_history"] = [{"url": rel + "#t2", "file": f2}]
+        m = self.mgr(FakeHttp())
+        self.assertEqual(m.local_hq_file(rel, 2, ""), f2)
+        self.assertEqual(m.local_hq_file(rel, None, "Deep Cut"), f2)
+        # another track (no title given) must not be served track 2's file
+        self.assertIsNone(m.local_hq_file(rel, 5, ""))
+
+    def test_cancel_while_resolving_sends_no_email(self):
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=0.0)})
+        real = http.get_text
+        m = self.mgr(http)
+        j = self.job(m)
+
+        def get_text(url, cookie):
+            j["_cancel"] = True                       # user hits cancel mid-resolve
+            return real(url, cookie)
+        http.get_text = get_text
+        with self.assertRaises(D.Cancelled):
+            m.process(j)
+        self.assertEqual(http.posted, [])
+
+    def test_inbox_network_error_keeps_the_email_for_next_poll(self):
+        link = "https://bandcamp.com/download?from=email&id=111&sig=s"
+
+        class FakeImap:
+            def login(self, u, p): pass
+            def select(self, *a, **k): pass
+            def logout(self): pass
+            def search(self, *a): return "OK", [b"1"]
+            def fetch(self, mid, what):
+                raw = ("Message-ID: <m1>\r\nContent-Type: text/html\r\n\r\n"
+                       '<a href="%s">dl</a>' % link.replace("&", "&amp;")).encode()
+                return "OK", [(b"1", raw)]
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=0.0),
+                               link: download_page(111)})
+        self.cfg["downloads"].update(imap_host="imap.example.com", imap_user="me@example.com")
+        self.kc["me@example.com"] = "pw"
+        m = self.mgr(http)
+        m._imap_factory = lambda host: FakeImap()
+        m._ensure_poller = lambda: None
+        m._ensure_worker = lambda: None
+        j = self.job(m)
+        m.process(j)
+        self.assertEqual(j["state"], "emailed")
+        real = http.get_text
+
+        def flaky(url, cookie):
+            if url == link:
+                raise D.urllib.error.URLError("timed out")
+            return real(url, cookie)
+        http.get_text = flaky
+        self.assertEqual(m.poll_inbox(), 0)            # network blip: not handled...
+        http.get_text = real
+        self.assertEqual(m.poll_inbox(), 1)            # ...so the next poll gets it
+        self.assertEqual(j["state"], "queued")
+        http.get_text = flaky                          # a pasted link, network down:
+        res = m.add_link(link)                         # an error answer, not a crash
+        self.assertEqual((res["ok"], res.get("retry")), (False, True))
+
+    def test_big_batch_keeps_every_queued_job_and_survives_restart(self):
+        m = self.mgr(FakeHttp())
+        m._ensure_worker = lambda: None
+        old = m.enqueue([{"url": f"https://a.bandcamp.com/album/old{i}"} for i in range(5)])
+        for jid in old:
+            m._set(m._find(jid), state="done")
+        ids = m.enqueue([{"url": f"https://a.bandcamp.com/album/r{i}"} for i in range(350)])
+        self.assertTrue(all(m._find(i) is not None for i in ids))   # none trimmed
+        self.assertIsNone(m._find(old[0]))                           # finished go first
+        saved = {d["id"] for d in self.cfg["download_jobs"]}
+        self.assertTrue(set(ids) <= saved)                           # all restorable
+
+    def test_poller_handle_cleared_on_exit(self):
+        m = self.mgr(FakeHttp())
+        t = threading.Thread(target=m._poll_loop)
+        m._poller = t
+        t.start()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertIsNone(m._poller)
+
+    def test_corrupt_cached_zip_is_dropped(self):
+        rel = "https://artist.bandcamp.com/album/dub"
+        m = self.mgr(FakeHttp())
+        os.makedirs(m.cache_dir, exist_ok=True)
+        bad = m._cache_path(rel, "Some Artist - Dub.zip")
+        with open(bad, "wb") as f:
+            f.write(b"not a zip")
+        jid = m.enqueue([{"url": rel, "track": {"num": 1, "title": "x"}}])[0]
+        with m._lock:
+            m._queue.clear()
+        self.assertFalse(m._from_cache(m._find(jid)))
+        self.assertFalse(os.path.exists(bad))
+
+    def test_odd_embedded_json_does_not_crash_parsing(self):
+        page = release_page() + '<script data-band="[1, 2]"></script>' \
+            + '<script data-tralbum-collect-info="null"></script>'
+        info = D.parse_release(page)
+        self.assertIsNone(info["fan_id"])
+        with self.assertRaises(D.DownloadError):
+            D.parse_release('<script data-tralbum="[1]"></script>')
+        bad_dl = '<div data-blob="%s"></div>' % html.escape(json.dumps(
+            {"digital_items": [{"downloads": ["x"]}]}))
+        with self.assertRaises(D.DownloadError):
+            D.parse_download_page(bad_dl)
+
+
+class LeftoverTests(unittest.TestCase):
+    """Temp files of a killed app get swept; user files never do."""
+    setUp, tearDown = ManagerTests.setUp, ManagerTests.tearDown
+    mgr, job = ManagerTests.mgr, ManagerTests.job
+    OLD = 3600                                   # an hour ago: past the grace period
+
+    def put(self, rel, data=b"x", age=0, is_dir=False):
+        p = os.path.join(self.tmp.name, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if is_dir:
+            os.makedirs(p)
+            write_bytes(os.path.join(p, "01 a.wav"), data)
+        else:
+            write_bytes(p, data)
+        if age:
+            import time
+            t = time.time() - age
+            for r, _ds, fs in os.walk(p) if is_dir else []:
+                for n in fs:
+                    os.utime(os.path.join(r, n), (t, t))
+            os.utime(p, (t, t))
+        return p
+
+    def test_temp_names_are_recognisable(self):
+        t = D.temp_path(os.path.join(self.tmp.name, "A - B.wav"))
+        self.assertEqual(os.path.dirname(t), self.tmp.name)
+        self.assertRegex(os.path.basename(t), D._TEMP_RE)
+        self.assertNotRegex("A - B.wav", D._TEMP_RE)
+        long = D.temp_path("x" * 250 + ".wav")
+        self.assertLess(len(os.path.basename(long)), 110)   # fits a 255-byte name
+
+    def test_sweep_removes_only_old_unclaimed_own_temp_files(self):
+        gone = [self.put(".A - B.wav.0123abcd.bcd-part", age=self.OLD),
+                self.put("Some Rel/.01 x.wav.89abcdef.bcd-part", age=self.OLD),
+                self.put(".Some Rel.0a0b0c0d.bcd-unzip", age=self.OLD, is_dir=True),
+                self.put("Old Name.zip.part", age=self.OLD)]          # older app version
+        kept = [self.put(".C.wav.11112222.bcd-part"),                  # fresh: maybe in use
+                self.put("song.wav", age=self.OLD),                    # user files ...
+                self.put("notes.part", age=self.OLD),
+                self.put(".hidden", age=self.OLD),
+                self.put("Firefox.zip.part", age=self.OLD),            # a browser's, with
+                self.put("Firefox.zip", age=self.OLD),                 # its placeholder
+                self.put(".x.wav.33334444.bcd-part", age=self.OLD, is_dir=True),  # wrong type
+                self.put("a/b/c/.deep.wav.55556666.bcd-part", age=self.OLD)]       # too deep
+        claimed = self.put(".D.wav.77778888.bcd-part", age=self.OLD)
+        kept.append(claimed)
+        with D._claim(claimed):
+            n = D.sweep_temp(self.tmp.name)
+        self.assertEqual(n, len(gone))
+        for p in gone:
+            self.assertFalse(os.path.exists(p), p)
+        for p in kept:
+            self.assertTrue(os.path.exists(p), p)
+
+    def test_sweep_does_not_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as other:
+            victim = os.path.join(other, ".v.wav.0123abcd.bcd-part")
+            write_bytes(victim, b"x")
+            os.utime(victim, (1, 1))
+            os.symlink(other, os.path.join(self.tmp.name, "link"))
+            D.sweep_temp(self.tmp.name)
+            self.assertTrue(os.path.exists(victim))
+
+    def test_restore_sweeps_once_in_the_background(self):
+        self.put(".A.wav.0123abcd.bcd-part", age=self.OLD)
+        self.put(".cache/.R.zip.0123abcd.bcd-part", age=self.OLD)
+        m = self.mgr(FakeHttp())
+        done = threading.Event()
+        calls = []
+        real = m.sweep_leftovers
+
+        def sweep():
+            calls.append(threading.current_thread() is threading.main_thread())
+            real()
+            done.set()
+        m.sweep_leftovers = sweep
+        m.restore()
+        m.restore()
+        self.assertTrue(done.wait(5))
+        self.assertEqual(calls, [False])               # once, and not on the caller
+        self.assertEqual(leftovers(self.tmp.name), [])
+
+    def test_album_download_leaves_only_the_final_folder(self):
+        url = "https://p4.bcbits.com/download/album?enc=wav&id=111"
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(free_page="https://bandcamp.com/download?id=111"),
+                               "https://bandcamp.com/download?id=111": download_page()},
+                        files={url: (zip_bytes(["1.wav", "2.wav"]), {"Content-Type": "application/zip",
+                                                                     "Content-Disposition": 'attachment; filename="Dub.zip"'})})
+        m = self.mgr(http)
+        j = self.job(m)
+        m.process(j)
+        self.assertEqual(j["file"], os.path.join(self.tmp.name, "Dub"))
+        self.assertEqual(os.listdir(self.tmp.name), ["Dub"])     # no zip, no temp folder
+        self.assertEqual(leftovers(self.tmp.name), [])
+        self.assertEqual(D._ACTIVE_TEMP, set())
+
+    def test_corrupt_album_zip_is_kept_under_its_real_name(self):
+        url = "https://p4.bcbits.com/download/album?enc=wav&id=111"
+        good = zip_bytes(["01 a.wav", "02 b.wav"])
+        i = good.rfind(b"RIFF....WAVE")
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(free_page="https://bandcamp.com/download?id=111"),
+                               "https://bandcamp.com/download?id=111": download_page()},
+                        files={url: (good[:i] + b"XXXX" + good[i + 4:],
+                                     {"Content-Type": "application/zip",
+                                      "Content-Disposition": 'attachment; filename="Dub.zip"'})})
+        m = self.mgr(http)
+        j = self.job(m)
+        with self.assertRaises(Exception):
+            m.process(j)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "Dub.zip")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "Dub")))
+        self.assertEqual(leftovers(self.tmp.name), [])
+
+    def test_progress_is_throttled_and_finishes_complete(self):
+        url = "https://p4.bcbits.com/download/album?enc=wav&id=111"
+        body = b"R" * (D.CHUNK * 12 + 5)
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(free_page="https://bandcamp.com/download?id=111"),
+                               "https://bandcamp.com/download?id=111": download_page()},
+                        files={url: (body, {"Content-Type": "audio/wav",
+                                            "Content-Length": str(len(body)),
+                                            "Content-Disposition": 'filename="x.wav"'})})
+        m = self.mgr(http)
+        j = self.job(m)
+        updates = []
+        real_set = m._set
+        m._set = lambda job, **kw: (updates.append(kw) if "received" in kw else None,
+                                    real_set(job, **kw))[1]
+        m.process(j)
+        self.assertEqual(j["state"], "done")
+        self.assertLessEqual(len(updates), 3)          # not one per 256 KiB chunk
+        self.assertEqual((j["received"], j["total"], j["progress"]),
+                         (len(body), len(body), 100))
+
+
+class ActiveCountTests(unittest.TestCase):
+    setUp, tearDown = ManagerTests.setUp, ManagerTests.tearDown
+    mgr = ManagerTests.mgr
+
+    def test_zero_without_a_downloader(self):
+        saved = D._CURRENT
+        try:
+            D._CURRENT = None
+            self.assertEqual(D.active_count(), 0)
+        finally:
+            D._CURRENT = saved
+
+    def test_counts_queued_and_running_only(self):
+        m = self.mgr(FakeHttp())
+        m._ensure_worker = lambda: None
+        ids = m.enqueue([{"url": f"https://a.bandcamp.com/album/r{i}"} for i in range(4)])
+        self.assertEqual(D.active_count(), 4)
+        m._set(m._find(ids[0]), state="downloading")
+        m._set(m._find(ids[1]), state="done")
+        m._set(m._find(ids[2]), state="emailed")      # waiting on an email: not busy
+        self.assertEqual(D.active_count(), 2)
+        self.assertEqual(m.active_count(), 2)
+
+    def test_dead_downloader_counts_zero(self):
+        import gc
+        m = self.mgr(FakeHttp())
+        m._ensure_worker = lambda: None
+        m.enqueue([{"url": "https://a.bandcamp.com/album/x"}])
+        del m
+        gc.collect()
+        self.assertEqual(D.active_count(), 0)
+
+
+class ResourceTests(unittest.TestCase):
+    """Bounded memory / threads."""
+    setUp, tearDown = ManagerTests.setUp, ManagerTests.tearDown
+    mgr, job = ManagerTests.mgr, ManagerTests.job
+
+    def test_idle_worker_exits_and_restarts_on_demand(self):
+        import time
+        from unittest import mock
+        wav = "https://p4.bcbits.com/download/album?enc=wav&id=111"
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(free_page="https://bandcamp.com/download?id=111"),
+                               "https://bandcamp.com/download?id=111": download_page()},
+                        files={wav: (b"RIFF", {"Content-Type": "audio/wav", "Content-Length": "4",
+                                               "Content-Disposition": 'filename="d.wav"'})})
+        m = self.mgr(http)
+        with mock.patch.object(D, "WORKER_IDLE_S", 0.05):
+            m._ensure_worker()
+            t = m._worker
+            t.join(2)
+            self.assertFalse(t.is_alive())
+            self.assertIsNone(m._worker)
+            jid = m.enqueue([{"url": "https://artist.bandcamp.com/album/dub"}])[0]
+            j = m._find(jid)
+            end = time.time() + 5
+            while j["state"] != "done" and time.time() < end:
+                time.sleep(0.02)
+            self.assertEqual(j["state"], "done", j.get("error"))
+
+    def test_seen_inbox_messages_are_capped_and_bodies_fetched_once(self):
+        from unittest import mock
+        fetched = []
+
+        class FakeImap:
+            def login(self, u, p): pass
+            def select(self, *a, **k): pass
+            def logout(self): pass
+            def search(self, *a): return "OK", [b"1 2 3"]
+            def fetch(self, mid, what):
+                fetched.append((mid, "HEADER" in what))
+                raw = ("Message-ID: <%s>\r\nContent-Type: text/plain\r\n\r\nno link" % mid.decode()).encode()
+                return "OK", [(mid, raw)]
+        self.cfg["downloads"].update(imap_host="imap.example.com", imap_user="me@example.com")
+        self.kc["me@example.com"] = "pw"
+        m = self.mgr(FakeHttp())
+        m._imap_factory = lambda host: FakeImap()
+        m.poll_inbox()
+        self.assertEqual(sum(1 for _m, hdr in fetched if not hdr), 3)
+        fetched.clear()
+        m.poll_inbox()                                 # all handled: headers only
+        self.assertEqual([hdr for _m, hdr in fetched], [True] * 3)
+        with mock.patch.object(D, "SEEN_MSGS_MAX", 2):
+            m._seen_msgs.clear()
+            m.poll_inbox()
+            self.assertEqual(list(m._seen_msgs), ["<2>", "<3>"])
+
+    def test_enqueue_reads_the_history_once(self):
+        loads = []
+        self.cfg["download_history"] = [{"url": f"https://a.bandcamp.com/album/h{i}"}
+                                        for i in range(500)]
+        m = D.Downloader(lambda: loads.append(1) or self.cfg, lambda k, v: None,
+                         lambda: None, http=FakeHttp(), cache_dir=self.tmp.name)
+        m._ensure_worker = lambda: None
+        ids = m.enqueue([{"url": f"https://a.bandcamp.com/album/h{i}"} for i in range(0, 400, 2)]
+                        + [{"url": "https://a.bandcamp.com/album/new"}])
+        self.assertLessEqual(len(loads), 2)
+        states = [m._find(i)["state"] for i in ids]
+        self.assertEqual(states.count("done"), 200)
+        self.assertEqual(states[-1], "queued")
+
+    def test_jobs_stay_bounded_on_restore(self):
+        self.cfg["download_jobs"] = [{"id": f"j{i}", "url": f"https://a.bandcamp.com/album/{i}",
+                                      "state": "done"} for i in range(500)]
+        m = self.mgr(FakeHttp())
+        m._start_sweep = lambda: None
+        m.restore()
+        self.assertLessEqual(len(m._jobs), 300)
+
+
+class AccountTests(unittest.TestCase):
+    """app/account.py (no test module of its own): write acknowledgement + crumbs."""
+
+    def test_explicit_ok_false_is_a_failure(self):
+        import account
+        from unittest import mock
+
+        class R(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): self.close()
+        for body, ok in (('{"ok": false}', False), ('{"success": false}', False),
+                         ('{"ok": true}', True), ('{"is_following": true}', True),
+                         ('{"error": true}', False)):
+            with mock.patch.object(account.urllib.request, "urlopen",
+                                   lambda *a, **k: R(body.encode())):
+                self.assertEqual(account._post_cb("x_cb", {}, "c=1", "k")["ok"], ok, body)
+
+    def test_crumbs_never_fetched_off_bandcamp(self):
+        import account
+        from unittest import mock
+        seen = []
+        with mock.patch.object(account.bot, "_get_text",
+                               lambda url, cookie=None: seen.append(url) or ""):
+            account.fetch_crumbs("identity=x", "https://evil.example.com/me")
+        self.assertEqual(seen, ["https://bandcamp.com/"])
+
+    def test_save_session_round_trip(self):
+        import account
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(account, "SUPPORT_DIR", d), \
+                mock.patch.object(account, "SESSION_PATH", os.path.join(d, "session.json")):
+            account.save_session("identity=x", "c", {"fan_id": 1})
+            self.assertEqual(account.load_session()["identity"], {"fan_id": 1})
+            self.assertEqual(os.stat(account.SESSION_PATH).st_mode & 0o777, 0o600)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,17 @@
 package com.pneooma.bandcampdigger
 
 import android.app.Application
-import com.chaquo.python.Python
-import com.chaquo.python.android.AndroidPlatform
+import android.util.Log
 
 class BcdApp : Application() {
     override fun onCreate() {
         super.onCreate()
         NativeBridge.app = this
-        if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+        // Cold start: bring up Python and import the backend modules in parallel with
+        // the activity inflating its views, instead of on the main thread.
+        Thread({
+            try { NativeBridge.py().callAttr("prewarm") }
+            catch (e: Throwable) { Log.w("BcdApp", "Python prewarm failed: ${e.message}") }
+        }, "bcd-py-warm").apply { priority = Thread.NORM_PRIORITY + 1 }.start()
     }
 }

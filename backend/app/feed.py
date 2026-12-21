@@ -36,6 +36,7 @@ import math
 import random
 import re
 import sys
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -192,6 +193,27 @@ def _pmap(fn, items, workers: int = MAX_WORKERS, label: str = "task") -> list:
         return list(ex.map(_safe, items))
 
 
+def _background(fn, label: str = "task"):
+    """Start ``fn()`` on a daemon thread; returns ``join()`` -> its result
+    (None if it raised — logged). For a sequential chain of calls that can
+    overlap with other work instead of blocking it."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["v"] = fn()
+        except Exception as e:  # noqa: BLE001 — isolated, logged
+            _log(f"{label} failed: {type(e).__name__}: {e}")
+
+    t = threading.Thread(target=run, name=f"bc-{label}", daemon=True)
+    t.start()
+
+    def join():
+        t.join()
+        return box.get("v")
+    return join
+
+
 def _norm_url(url) -> str | None:
     """Canonical form of a release URL for dedupe/exclusion matching:
     scheme-less, lowercase host, no query/fragment, no trailing slash.
@@ -277,6 +299,416 @@ def _is_free_or_nyp(item: dict) -> bool:
     return _as_float(item.get("price"), None) == 0.0
 
 
+# --------------------------------------------------------------------------
+# TASTE SEEDS — in-app likes + playlist tracks (contract C5)
+# --------------------------------------------------------------------------
+# Likes (server STATE["collection"]) and playlist tracks (STATE["playlists"])
+# are turned into weighted seeds. A seed with a Bandcamp id is mined like a
+# collection item (its collectors become neighbors); every seed — with or
+# without an id — also feeds a lightweight TASTE PROFILE (artists, release
+# pages ~ labels, tags, genres) that boosts candidates sharing those traits.
+SEED_MODES = ("all", "likes", "playlist")
+LIKE_SEED_BASE = 1.0          # a like is a deliberate "more like this"
+PLAYLIST_SEED_BASE = 0.8      # a playlist add is curation (a bit weaker in "all")
+SEED_HALFLIFE_DAYS = 60.0     # like/playlist recency: weight halves every 60 days
+SEED_RANK_HALF = 30           # ...or every 30 positions back when no timestamp
+SEED_DECAY_FLOOR = 0.2        # old seeds never fully vanish
+SEED_DUP_CAP = 2.5            # same release liked + in 3 playlists: capped weight
+TASTE_SEEDS_ALL = 8           # likes/playlist seeds mined in seed=all
+TASTE_SEEDS_FOCUSED = 16      # ...and in seed=likes / seed=playlist
+ARTIST_TASTE_STEP = 0.25      # +25% per liked/playlisted release by this artist
+ARTIST_TASTE_MAX = 0.75       #   (capped: 3+ items -> x1.75)
+PAGE_TASTE_STEP = 0.2         # release page (label / artist subdomain) recurring
+PAGE_TASTE_MAX = 0.5          #   across >= 2 seeds: +20% each, capped x1.5
+TAG_TASTE_BOOST = 0.4         # x(1 + 0.4 * tag affinity in [0, 1])
+OVERLAP_BONUS = 0.35          # neighbor who co-owns k seeds: aff x(1 + .35*(k-1))
+OVERLAP_MAX_SEEDS = 4         #   (k capped at 4)
+FAN_SIZE_SPAN_REF_DAYS = 365  # collection-size estimate: a full page bought in
+FAN_SIZE_MAX_MULT = 30        #   N days ~ (365/N) pages a year, capped x30
+SKIP_PENALTY = 0.8            # x0.8 per (recency-decayed) quick skip of an artist
+SKIP_PENALTY_MAX = 3          #   at most 3 steps (x0.51)
+FRESH_DAYS = 90               # releases younger than this get a freshness boost
+FRESH_BOOST = 0.3             #   up to x1.3, fading linearly with age
+MAX_PER_ARTIST = 2            # hard diversity caps in the final list
+MAX_PER_LABEL = 3
+INTERLEAVE_WINDOW = 8         # look-ahead when avoiding back-to-back same artist/seed
+BUILD_BUDGET_S = 15.0         # fetches that would START after this are skipped
+
+
+def _host(url) -> str | None:
+    """Lowercased host of a release URL ("label.bandcamp.com"): on Bandcamp
+    the page a release lives on is its artist's or its label's, so a host that
+    recurs across seeds is a scene/label signal."""
+    nu = _norm_url(url)
+    if not nu:
+        return None
+    host = nu.split("/", 1)[0]
+    return host if "." in host else None
+
+
+def _page_name(host) -> str:
+    """Human name for a release host: "ghostly.bandcamp.com" -> "ghostly"."""
+    if not isinstance(host, str):
+        return ""
+    return host[:-len(".bandcamp.com")] if host.endswith(".bandcamp.com") else host
+
+
+def _clean_tags(tags) -> list:
+    if isinstance(tags, str):
+        tags = tags.split(",")
+    if not isinstance(tags, (list, tuple)):
+        return []
+    out = []
+    for t in tags[:12]:
+        if isinstance(t, dict):
+            t = t.get("name") or t.get("norm_name")
+        if isinstance(t, str) and t.strip():
+            out.append(t.strip().lower().replace(" ", "-"))
+    return out
+
+
+def _seed_from_track(t: dict, source: str, base: float, decay: float,
+                     playlist=None) -> dict | None:
+    """One normalized seed from a like / playlist track dict (defensive)."""
+    if not isinstance(t, dict):
+        return None
+    url = t.get("releaseUrl") or t.get("url") or ""
+    url = url if isinstance(url, str) else ""
+    artist = t.get("artist") or t.get("band_name") or ""
+    artist = artist.strip() if isinstance(artist, str) else ""
+    iid = _as_int(t.get("item_id"))
+    itype = str(t.get("item_type") or "a")
+    if not (url or artist or iid):
+        return None
+    return {
+        "key": _tralbum_key(itype, iid) if iid else None,
+        "item_id": iid, "item_type": "t" if itype.lower().startswith("t") else "a",
+        "band_id": _as_int(t.get("band_id")),
+        "artist": artist, "artist_l": artist.lower(),
+        "host": _host(url), "url": url, "nurl": _norm_url(url),
+        "genre_id": _as_int(t.get("genre_id")),
+        "tags": _clean_tags(t.get("tags")),
+        "weight": base * decay, "source": source, "playlist": playlist,
+    }
+
+
+def _decays(items: list, now: float) -> list:
+    """Recency weight per item of an append-ordered list (oldest first):
+    from its ``added_at``/``added`` timestamp when known, else from its
+    position counted back from the newest entry.
+
+    Legacy rows (stored before ``added_at`` existed) sit BEFORE every
+    timestamped row, so an untimestamped item is never weighted as fresher
+    than the oldest timestamped item that follows it (otherwise 100 old likes
+    followed by 5 new ones would all look a few days old)."""
+    n = len(items)
+    out = [0.0] * n
+    ceiling = 1.0            # decay of the nearest later timestamped item
+    for i in range(n - 1, -1, -1):
+        t = items[i]
+        ts = _parse_ts(t.get("added_at") or t.get("added")) if isinstance(t, dict) else None
+        if ts is not None and ts > 1e11:          # epoch milliseconds (JS Date.now())
+            ts /= 1000.0
+        if ts is not None and math.isfinite(ts) and ts > 0:
+            d = 0.5 ** (max(0.0, now - ts) / (SEED_HALFLIFE_DAYS * 86400.0))
+            ceiling = min(ceiling, d)
+        else:
+            d = min(ceiling, 0.5 ** ((n - 1 - i) / SEED_RANK_HALF))
+        out[i] = max(SEED_DECAY_FLOOR, d)
+    return out
+
+
+def taste_seeds(likes=None, playlists=None, mode: str = "all",
+                playlist_id=None, now: float | None = None) -> list:
+    """Weighted seeds from in-app likes and playlist tracks.
+
+    mode "likes": likes only; "playlist": only the playlist whose ``id``
+    equals ``playlist_id`` (compared as strings); anything else ("all"): likes
+    + every playlist. Duplicate releases merge (weights add, capped at
+    SEED_DUP_CAP; a like wins the source label). Never raises; returns the
+    seeds sorted by weight (desc).
+    """
+    now = _as_float(now, None) or time.time()
+    raw: list = []
+    if mode in ("all", "likes"):
+        lk = [t for t in (likes or []) if isinstance(t, dict)] \
+            if isinstance(likes, list) else []
+        for t, d in zip(lk, _decays(lk, now)):
+            raw.append(_seed_from_track(t, "like", LIKE_SEED_BASE, d))
+    if mode in ("all", "playlist"):
+        base = 1.0 if mode == "playlist" else PLAYLIST_SEED_BASE
+        for p in (playlists if isinstance(playlists, list) else []):
+            if not isinstance(p, dict):
+                continue
+            if mode == "playlist" and str(p.get("id")) != str(playlist_id):
+                continue
+            its = p.get("items")
+            its = [t for t in its if isinstance(t, dict)] if isinstance(its, list) else []
+            name = p.get("name") if isinstance(p.get("name"), str) else None
+            for t, d in zip(its, _decays(its, now)):
+                raw.append(_seed_from_track(t, "playlist", base, d, playlist=name))
+    merged: dict = {}
+    for s in raw:
+        if s is None:
+            continue
+        mk = s["key"] or s["nurl"] or ("artist", s["artist_l"])
+        cur = merged.get(mk)
+        if cur is None:
+            merged[mk] = s
+            continue
+        cur["weight"] = min(SEED_DUP_CAP, cur["weight"] + s["weight"])
+        if s["source"] == "like" and cur["source"] != "like":
+            cur["source"], cur["playlist"] = "like", None
+        for f in ("key", "item_id", "band_id", "genre_id", "host", "url", "nurl"):
+            if cur.get(f) is None and s.get(f) is not None:
+                cur[f] = s[f]
+        if not cur["artist"] and s["artist"]:
+            cur["artist"], cur["artist_l"] = s["artist"], s["artist_l"]
+        cur["tags"] = list(dict.fromkeys(cur["tags"] + s["tags"]))[:12]
+    return sorted(merged.values(), key=lambda s: s["weight"], reverse=True)
+
+
+def pick_seeds(seeds: list, n: int) -> list:
+    """Up to ``n`` mineable seeds (those with a Bandcamp id), strongest first
+    but one per artist before any artist gets a second — so a playlist with
+    ten tracks by one act doesn't spend the whole lookup budget on it."""
+    usable = [s for s in seeds if isinstance(s, dict) and s.get("key")]
+    first, rest, seen = [], [], set()
+    for s in usable:
+        a = s.get("artist_l") or ("id", s.get("band_id") or s["key"])
+        (rest if a in seen else first).append(s)
+        seen.add(a)
+    return (first + rest)[:max(0, n)]
+
+
+def seed_digest(seeds: list) -> str:
+    """Short stable fingerprint of a seed set (for cache keys).
+
+    Built from seed IDENTITY (release + source + playlist), not from the
+    time-decayed weights: those drift continuously with ``now``, and with many
+    timestamped seeds some weight would cross a rounding boundary every few
+    minutes, minting a new cache key (= a 15 s rebuild) on almost every open.
+    A like / unlike / playlist add / removal still changes the digest."""
+    import hashlib
+    parts = sorted(
+        f"{s.get('nurl') or s.get('key') or s.get('artist_l')}:{s.get('source')}"
+        f":{s.get('playlist') or ''}"
+        for s in seeds if isinstance(s, dict))
+    return hashlib.sha1("|".join(parts).encode("utf-8", "replace")).hexdigest()[:10]
+
+
+def taste_profile(seeds: list, eng_tags=None) -> dict:
+    """Artist / release-page / tag / genre affinities from taste seeds.
+
+    ``artist_n`` / ``host_n`` count DISTINCT seed releases per artist / page
+    (co-occurrence across several liked/playlisted items is what matters).
+    ``tag`` is normalized so the strongest tag is 1.0; positive in-app tag
+    engagement (``eng_tags``) is folded in at half weight.
+    """
+    prof = {"artist": {}, "artist_n": {}, "artist_name": {}, "artist_liked": set(),
+            "host_n": {}, "tag": {}, "genre": {}}
+    for s in seeds or []:
+        if not isinstance(s, dict):
+            continue
+        w = _as_float(s.get("weight"), 0.0) or 0.0
+        a = s.get("artist_l")
+        if a:
+            prof["artist"][a] = prof["artist"].get(a, 0.0) + w
+            prof["artist_n"][a] = prof["artist_n"].get(a, 0) + 1
+            prof["artist_name"].setdefault(a, s.get("artist") or a)
+            if s.get("source") == "like":
+                prof["artist_liked"].add(a)
+        h = s.get("host")
+        if h:
+            prof["host_n"][h] = prof["host_n"].get(h, 0) + 1
+        tags = list(s.get("tags") or [])
+        gid = s.get("genre_id")
+        if gid is not None:
+            prof["genre"][gid] = prof["genre"].get(gid, 0.0) + w
+            gt = getattr(api, "GENRE_ID_TO_TAG", {}).get(gid)
+            if gt:
+                tags.append(gt)
+        for tg in set(tags):
+            prof["tag"][tg] = prof["tag"].get(tg, 0.0) + w
+    if isinstance(eng_tags, dict) and prof["tag"]:
+        top = max(prof["tag"].values())
+        epos = {k.strip().lower(): v for k, v in eng_tags.items()
+                if isinstance(k, str) and (_as_float(v, 0.0) or 0.0) > 0}
+        emax = max(epos.values(), default=0.0)
+        for k, v in epos.items():
+            prof["tag"][k] = prof["tag"].get(k, 0.0) + 0.5 * top * v / emax
+    tmax = max(prof["tag"].values(), default=0.0)
+    if tmax > 0:
+        prof["tag"] = {k: v / tmax for k, v in prof["tag"].items()}
+    return prof
+
+
+def taste_multiplier(entry: dict, prof: dict):
+    """(multiplier >= 1, hint) for a candidate against a taste profile.
+
+    * artist co-occurrence: +ARTIST_TASTE_STEP per seed release by the same
+      artist (capped), and a release page (label) that recurs across >= 2
+      seeds: +PAGE_TASTE_STEP each (capped) — the larger of the two applies
+      (a self-released artist's page would otherwise count twice);
+    * tag affinity: x(1 + TAG_TASTE_BOOST * best matching tag weight).
+    ``hint`` is ("artist", name, n, liked?) / ("page", name, n) / ("tag", tag, w) /
+    None — used for the ``why`` text.
+    """
+    if not prof:
+        return 1.0, None
+    a = entry.get("artist")
+    a = a.strip().lower() if isinstance(a, str) else ""
+    n_a = prof.get("artist_n", {}).get(a, 0) if a else 0
+    artist_b = min(ARTIST_TASTE_MAX, ARTIST_TASTE_STEP * n_a) if n_a else 0.0
+    h = _host(entry.get("releaseUrl"))
+    n_h = prof.get("host_n", {}).get(h, 0) if h else 0
+    page_b = min(PAGE_TASTE_MAX, PAGE_TASTE_STEP * n_h) if n_h >= 2 else 0.0
+    hint = None
+    if artist_b >= page_b and artist_b > 0:
+        hint = ("artist", prof.get("artist_name", {}).get(a) or entry.get("artist"), n_a,
+                a in prof.get("artist_liked", ()))
+    elif page_b > 0:
+        hint = ("page", _page_name(h), n_h)
+    mult = 1.0 + max(artist_b, page_b)
+    tags = _clean_tags(entry.get("tags"))
+    gt = getattr(api, "GENRE_ID_TO_TAG", {}).get(entry.get("genre_id"))
+    if gt:
+        tags.append(gt)
+    tw = prof.get("tag", {})
+    best_t, best_w = None, 0.0
+    for t in tags:
+        if tw.get(t, 0.0) > best_w:
+            best_t, best_w = t, tw[t]
+    if best_w > 0:
+        mult *= 1.0 + TAG_TASTE_BOOST * min(1.0, best_w)
+        if hint is None and best_w >= 0.5:
+            hint = ("tag", best_t, best_w)
+    return mult, hint
+
+
+def fan_size_estimate(resp, items) -> float:
+    """Rough size of a fan's collection from one page: an explicit count when
+    the payload carries one, else page length scaled by how fast the page was
+    bought (a page that spans 10 days belongs to a mega-collector; one that
+    spans two years to a selective fan)."""
+    if isinstance(resp, dict):
+        for k in ("collection_count", "item_count", "total_count", "total_items"):
+            v = _as_int(resp.get(k))
+            if v and v > 0:
+                return float(v)
+    n = len(items) if isinstance(items, list) else 0
+    if not n or not (isinstance(resp, dict) and resp.get("more_available")):
+        return float(n)
+    stamps = [t for t in (_parse_ts(it.get("added") or it.get("purchased"))
+                          for it in items if isinstance(it, dict)) if t]
+    if len(stamps) < 2:
+        return float(n) * 3
+    span_days = max(1.0, (max(stamps) - min(stamps)) / 86400.0)
+    mult = max(1.0, min(FAN_SIZE_MAX_MULT, FAN_SIZE_SPAN_REF_DAYS / span_days))
+    return float(n) * mult
+
+
+def freshness_mult(item: dict, now: float) -> float:
+    """x(1 + FRESH_BOOST * (1 - age/FRESH_DAYS)) for releases younger than
+    FRESH_DAYS (by ``release_date`` when the payload has one); else 1."""
+    if not isinstance(item, dict):
+        return 1.0
+    ts = _parse_ts(item.get("release_date"))
+    if ts is None:
+        return 1.0
+    age = (now - ts) / 86400.0
+    if age < -30 or age >= FRESH_DAYS:   # far-future dates are junk
+        return 1.0
+    return 1.0 + FRESH_BOOST * (1.0 - max(0.0, age) / FRESH_DAYS)
+
+
+def _seed_phrase(meta: dict) -> str | None:
+    """'Because you liked X'-style phrase for one seed's metadata."""
+    if not isinstance(meta, dict):
+        return None
+    a = meta.get("artist") or None
+    src = meta.get("source")
+    if src == "like":
+        return f"Because you liked {a}" if a else "Because of a track you liked"
+    if src == "playlist":
+        pl = meta.get("playlist")
+        who = f"Fans of {a}" if a else "Fans of a track"
+        return f"{who} in “{pl}” also bought this" if pl else f"{who} in your playlists also bought this"
+    if src == "wishlist":
+        return f"Fans of {a} (on your wishlist) also bought this" if a else None
+    if src == "engaged":
+        return f"Because you've been playing {a}" if a else None
+    if src == "collection":
+        return f"Fans of {a} in your collection also bought this" if a else None
+    return None
+
+
+def why_for(entry: dict, seed_meta: dict, hint=None) -> str | None:
+    """Short human reason for a pick. Taste hints about the candidate itself
+    (an artist you keep liking, a label page recurring in your picks) win;
+    otherwise name the seed(s) whose fans led here."""
+    if hint and hint[0] == "artist" and hint[1]:
+        return (f"New from {hint[1]} — you picked {hint[2]} of theirs"
+                if hint[2] >= 2 else
+                f"More from {hint[1]}, whom you liked" if len(hint) > 3 and hint[3] else
+                f"More from {hint[1]}, from your playlists")
+    if hint and hint[0] == "page" and hint[1]:
+        return f"On {hint[1]}, home to {hint[2]} of your picks"
+    votes = entry.get("seed_votes") or {}
+    top = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+    names = []
+    for sk, _v in top:
+        a = (seed_meta.get(sk) or {}).get("artist")
+        if a and a not in names:
+            names.append(a)
+        if len(names) == 2:
+            break
+    if top:
+        first = seed_meta.get(top[0][0]) or {}
+        if len(names) == 2 and first.get("source") in ("like", "playlist", None):
+            return f"Fans of {names[0]} and {names[1]} also bought this"
+        phrase = _seed_phrase(first)
+        if phrase:
+            return phrase
+        if len(names) == 2:
+            return f"Fans of {names[0]} and {names[1]} also bought this"
+    if hint and hint[0] == "tag" and hint[1]:
+        return f"Matches your {str(hint[1]).replace('-', ' ')} picks"
+    return None
+
+
+def interleave(tracks: list, window: int = INTERLEAVE_WINDOW) -> list:
+    """Reorder so the same artist never plays back to back and no driving
+    seed gets more than two picks in a row: greedily take the first of the
+    next ``window`` items that breaks the run; fall back to rank order.
+    Stable otherwise (a list that already alternates is unchanged)."""
+    rest = list(tracks)
+    out: list = []
+
+    def ident(t):
+        a = t.get("band_id") or (t.get("artist") or "").strip().lower() or None
+        return a, t.get("_seed")
+
+    def ok(t, strict_seed=True):
+        a, s = ident(t)
+        pa, ps = ident(out[-1])
+        if pa is not None and a == pa:
+            return False
+        if strict_seed and s is not None and len(out) >= 2 and \
+                ps == s and ident(out[-2])[1] == s:
+            return False
+        return True
+
+    while rest:
+        pick = 0
+        if out:
+            cands = rest[:window]
+            pick = next((i for i, t in enumerate(cands) if ok(t)),
+                        next((i for i, t in enumerate(cands) if ok(t, False)), 0))
+        out.append(rest.pop(pick))
+    return out
+
+
 def build_feed(
     cookie: str | None,
     fan_id,
@@ -295,9 +727,30 @@ def build_feed(
     exclusions=None,
     played=None,
     focus="auto",
+    taste=None,
+    seed_mode: str = "all",
+    liked_urls=None,
+    budget_s: float | None = BUILD_BUDGET_S,
 ) -> dict:
     """
     Build a collaborative-filtering "My Feed" for the given fan.
+
+    Contract C5 additions:
+        taste         Seeds from in-app likes / playlists (``taste_seeds()``).
+                      Those with a Bandcamp id are mined for neighbors; all of
+                      them shape the taste profile (artist / label-page /
+                      tag co-occurrence boosts — see ``taste_multiplier``).
+        seed_mode     "all" (collection + wishlist + engagement + taste),
+                      "likes" / "playlist" (ONLY the taste seeds drive the
+                      neighbors and the genre profile; the collection is still
+                      read so owned releases are never recommended). With no
+                      mineable taste seed in a focused mode the result is
+                      ``{"ok": True, "tracks": [], "empty_reason": ...}``.
+        liked_urls    Release URLs the user already liked — never recommended.
+        budget_s      Wall-clock budget: network fetches that would START
+                      after it are skipped (logged, ``stats.budget_hit``).
+    Every track also carries ``why`` (a short human reason naming the seed or
+    taste trait behind it) next to the older ``reason``.
 
     Parameters
         cookie        Bandcamp auth cookie (passed through to `api`).
@@ -386,6 +839,23 @@ def build_feed(
         if now is None:
             now = time.time()
         now = _as_float(now, time.time())
+        seed_mode = seed_mode if seed_mode in SEED_MODES else "all"
+        focused = seed_mode != "all"
+        taste = [s for s in taste if isinstance(s, dict)] if isinstance(taste, list) else []
+        t_start = time.monotonic()
+        budget_hit = [0]
+
+        def _in_budget(fn):
+            """Wrap a fetch so it is skipped (None) once the budget is spent."""
+            if not budget_s or budget_s <= 0:
+                return fn
+
+            def run(x):
+                if time.monotonic() - t_start > budget_s:
+                    budget_hit[0] += 1
+                    return None
+                return fn(x)
+            return run
 
         try:
             fan_id_int = int(fan_id)
@@ -416,8 +886,19 @@ def build_feed(
         # feed keeps offering fresh tracks (avoid hearing the same track twice).
         # URLs are canonicalized so ?from= / trailing-slash / http variants match.
         played_urls: set = {u for u in map(_norm_url, played or []) if u}
+        # Already-liked releases are known — never surface them as "new".
+        played_urls |= {u for u in map(_norm_url, liked_urls or []) if u}
+        played_urls |= {s["nurl"] for s in taste if s.get("nurl")}
+        # Quick skips (recency-decayed count per artist) -> soft demotion.
+        eng_skip = _num_map(engagement.get("skip"))
         excl_urls: set = set()
         excl_names: set = set()
+        excl_artist_urls: set = set()
+
+        def _artist_url_excluded(url) -> bool:
+            u = url.lower() if isinstance(url, str) else ""
+            return bool(u) and any(m in u for m in excl_artist_urls)
+
         for e in (exclusions or []):
             match = e.get("match") if isinstance(e, dict) else None
             match = match.strip() if isinstance(match, str) else ""
@@ -429,12 +910,18 @@ def build_feed(
                     excl_urls.add(nu)
             else:  # artist by name (or label/band URL) — match on lowercased name
                 excl_names.add(match.lower())
+                # An artist excluded by its band/label URL (what the UI stores
+                # when you dislike from an artist link) must also match the
+                # candidate's band URL — like server._excluded_track does.
+                if "/" in match or "." in match:
+                    excl_artist_urls.add(match.lower())
 
         # ------------------------------------------------------------------
         # 1) PROFILE — one page each of the user's collection + wishlist.
         #    Track which list each item came from (wishlist = stronger intent).
         # ------------------------------------------------------------------
         owned: set = set()
+        owned_more = None           # join() -> tralbum ids from older collection pages
         genre_w_raw: dict = {}      # genre_id -> weighted count
         genre_w_total = 0.0
         # seed candidates: (item, is_wishlist) for ALBUM items in the acc window
@@ -448,6 +935,40 @@ def build_feed(
         # old purchases re-recommended. Bounded (won't fetch the whole crate).
         OWNED_EXTRA_PAGES = 3       # extra collection pages beyond the first
         OWNED_PAGE_COUNT = 80       # items per owned-only page
+
+        def _owned_pages(resp) -> set:
+            ids: set = set()
+            token = resp.get("last_token")
+            pages = 0
+            while (
+                token
+                and pages < OWNED_EXTRA_PAGES
+                and resp.get("more_available") is not False
+            ):
+                pages += 1
+                try:
+                    resp = api.collection_items(
+                        fan_id_int,
+                        older_than_token=token,
+                        count=OWNED_PAGE_COUNT,
+                        cookie=cookie,
+                    )
+                except Exception as e:
+                    _log(f"owned-page fetch failed: {e}")
+                    break
+                if isinstance(resp, dict) and resp.get("error"):
+                    _log(f"owned-page fetch returned error: {resp.get('error')}")
+                    break
+                more = resp.get("items") if isinstance(resp, dict) else None
+                if not isinstance(more, list) or not more:
+                    break
+                for it in more:
+                    if isinstance(it, dict):
+                        tid = it.get("tralbum_id")
+                        if tid is not None:
+                            ids.add(tid)
+                token = resp.get("last_token")
+            return ids
 
         # Track fetch outcomes so we can distinguish a genuine failure (all seed
         # sources errored) from a legitimately-empty collection/wishlist.
@@ -499,7 +1020,9 @@ def build_feed(
                 # collect album seed candidates within the niche acc window.
                 # When excluding DJ-sets/comps, never let them become seeds —
                 # seeding off a mix would pull in mix-loving neighbors.
-                if it.get("tralbum_type") == "a" and tid is not None:
+                # (seed=likes / seed=playlist: the collection only defines
+                # what you own, it doesn't seed.)
+                if not focused and it.get("tralbum_type") == "a" and tid is not None:
                     acc = _as_int(it.get("also_collected_count"))
                     if acc is not None and SEED_ACC_LO <= acc <= SEED_ACC_HI:
                         if exclude_djsets and _is_djset_or_comp(
@@ -512,37 +1035,12 @@ def build_feed(
             # the full profile above), page a few more times with the returned
             # `last_token` to widen the `owned` set — so big collections don't
             # get old purchases re-recommended. We ONLY harvest tralbum_ids here.
-            if not is_wishlist and isinstance(resp, dict):
-                token = resp.get("last_token")
-                pages = 0
-                while (
-                    token
-                    and pages < OWNED_EXTRA_PAGES
-                    and resp.get("more_available") is not False
-                ):
-                    pages += 1
-                    try:
-                        resp = api.collection_items(
-                            fan_id_int,
-                            older_than_token=token,
-                            count=OWNED_PAGE_COUNT,
-                            cookie=cookie,
-                        )
-                    except Exception as e:
-                        _log(f"owned-page fetch failed: {e}")
-                        break
-                    if isinstance(resp, dict) and resp.get("error"):
-                        _log(f"owned-page fetch returned error: {resp.get('error')}")
-                        break
-                    more = resp.get("items") if isinstance(resp, dict) else None
-                    if not isinstance(more, list) or not more:
-                        break
-                    for it in more:
-                        if isinstance(it, dict):
-                            tid = it.get("tralbum_id")
-                            if tid is not None:
-                                owned.add(tid)
-                    token = resp.get("last_token")
+            # The pages are sequential (each needs the previous token) but only
+            # matter once candidates are scored, so they run in the background
+            # while seeds' collectors and neighbors are fetched.
+            if not is_wishlist and isinstance(resp, dict) and resp.get("last_token"):
+                owned_more = _background(lambda first=resp: _owned_pages(first),
+                                         "owned pages")
 
         # If EVERY seed source errored (as opposed to returning a genuinely
         # empty collection/wishlist), signal failure rather than caching an
@@ -552,6 +1050,7 @@ def build_feed(
             seed_sources > 0
             and seed_source_errors >= seed_sources
             and not seed_pool
+            and not any(s.get("key") for s in taste)
         ):
             _log("all profile seed sources failed to fetch — signalling failure")
             return {
@@ -569,8 +1068,15 @@ def build_feed(
         # proportion — so the feed leans toward genres you listen to, not just
         # ones you own. Negative affinity (skips) is ignored here (handled at the
         # artist level) so a single skip can never zero out a genre you own.
+        # TASTE profile (likes / playlists). In a focused seed mode it also
+        # REPLACES the collection's genre profile, so "auto" genre focus
+        # follows the playlist/likes instead of the whole crate.
+        prof = taste_profile(taste, engagement.get("tag"))
+        if focused:   # (no genre info on the seeds -> no auto focus)
+            genre_w_raw = dict(prof["genre"])
+            genre_w_total = sum(genre_w_raw.values())
         eng_genre_pos = {g: v for g, v in eng_genre.items() if v > 0}
-        if eng_genre_pos and genre_w_total > 0:
+        if eng_genre_pos and genre_w_total > 0 and not focused:
             eng_tot = sum(eng_genre_pos.values())
             budget = ENGAGE_GENRE_MULT * genre_w_total
             for gid, v in eng_genre_pos.items():
@@ -616,13 +1122,43 @@ def build_feed(
 
         seed_pool.sort(key=_seed_w, reverse=True)
         seed_items: list = []
+        # seed key -> {"artist", "source", "playlist"} for the `why` text.
+        seed_meta: dict = {}
+
+        def _meta(k, artist, source, playlist=None):
+            if k is not None and k not in seed_meta:
+                seed_meta[k] = {"artist": artist if isinstance(artist, str) and artist else None,
+                                "source": source, "playlist": playlist}
+
         for triple in seed_pool[:seeds]:
             seed_items.append((triple[0], _seed_w(triple)))
-        # In-app seeds: releases you liked / downloaded / played through here.
+            _meta(_tralbum_key(triple[0].get("tralbum_type"), triple[0].get("tralbum_id")),
+                  triple[0].get("band_name"), "wishlist" if triple[1] else "collection")
         eng_idf = max(0.0, log_C - math.log1p(ENGAGE_SEED_ACC))
+        # Likes / playlist tracks (C5): recency-weighted, one per artist first.
+        # Registered BEFORE engagement seeds so a liked release is explained
+        # as "you liked" rather than "you've been playing".
+        taste_used = pick_seeds(taste, TASTE_SEEDS_FOCUSED if focused else TASTE_SEEDS_ALL)
+        for sd in taste_used:
+            seed_items.append(({"tralbum_id": sd["item_id"],
+                                "tralbum_type": sd["item_type"]},
+                               eng_idf * max(0.05, sd["weight"])))
+            _meta(sd["key"], sd.get("artist"), sd.get("source"), sd.get("playlist"))
+            owned.add(sd["item_id"])   # don't recommend the seed back
+        if focused and not taste_used:
+            why = ("None of your liked tracks can seed recommendations yet "
+                   "(they carry no Bandcamp id) — like a few more and rebuild."
+                   if seed_mode == "likes" and taste else
+                   "None of this playlist’s tracks can seed recommendations "
+                   "(no Bandcamp ids)." if taste else
+                   "Nothing to start from yet.")
+            return {"ok": True, "tracks": [], "empty_reason": why,
+                    "stats": {"seeds": 0, "neighbors": 0, "candidates": 0,
+                              "seed_mode": seed_mode, "taste_seeds": len(taste)}}
+        # In-app seeds: releases you liked / downloaded / played through here.
         eng_seeds = engagement.get("seeds")
         eng_seeds = [sd for sd in eng_seeds if isinstance(sd, dict)] \
-            if isinstance(eng_seeds, list) else []
+            if isinstance(eng_seeds, list) and not focused else []
         for sd in eng_seeds[:ENGAGE_SEEDS_MAX]:
             if sd.get("item_id") is None or sd.get("item_id") in owned:
                 continue
@@ -630,8 +1166,11 @@ def build_feed(
             seed_items.append(({"tralbum_id": sd["item_id"],
                                 "tralbum_type": sd.get("item_type") or "a"},
                                eng_idf * strength))
+            _meta(_tralbum_key(sd.get("item_type") or "a", sd["item_id"]),
+                  sd.get("artist"), "engaged")
             owned.add(sd["item_id"])   # don't recommend the seed back
-        _log(f"seeds: {len(seed_items)} (of {len(seed_pool)} eligible albums)")
+        _log(f"seeds: {len(seed_items)} (of {len(seed_pool)} eligible albums, "
+             f"{len(taste_used)} from likes/playlists, mode={seed_mode})")
 
         # ------------------------------------------------------------------
         # 3) NEIGHBORS — fans who also collected each seed, weighted by idf_seed.
@@ -647,9 +1186,14 @@ def build_feed(
                 seed_by_key[k] = seed_by_key.get(k, 0.0) + idf_seed
         seed_keys = list(seed_by_key)
         collector_resps = _pmap(
-            lambda k: api.tralbum_collectors(k[0], k[1], count=40, cookie=cookie),
+            _in_budget(lambda k: api.tralbum_collectors(k[0], k[1], count=40,
+                                                        cookie=cookie)),
             seed_keys, label="collectors fetch",
         )
+        # Which seeds each neighbor co-owns (overlap breadth + `why`), and any
+        # collection-size hint the collectors payload carries.
+        neighbor_seeds: dict = {}
+        neighbor_size: dict = {}
         for k, resp in zip(seed_keys, collector_resps):
             idf_seed = seed_by_key[k]
             results = resp.get("results") if isinstance(resp, dict) else None
@@ -662,17 +1206,31 @@ def build_feed(
                 if nfid is None or nfid == fan_id_int or nfid == fan_id:
                     continue
                 neighbor_aff[nfid] = neighbor_aff.get(nfid, 0.0) + idf_seed
+                neighbor_seeds.setdefault(nfid, set()).add(k)
+                for sk in ("collection_count", "item_count"):
+                    sz = _as_int(fan.get(sk))
+                    if sz and sz > 0:
+                        neighbor_size[nfid] = sz
                 if nfid not in neighbor_name:
                     neighbor_name[nfid] = (
                         fan.get("name") or fan.get("username") or "a fan"
                     )
 
-        # Fans you follow on Bandcamp are hand-picked taste neighbors.
+        # Collaborative OVERLAP: a fan who co-owns several of your seeds is a
+        # much better taste match than one who shares a single release.
+        for nfid, sks in neighbor_seeds.items():
+            k_shared = min(OVERLAP_MAX_SEEDS, len(sks))
+            if k_shared > 1:
+                neighbor_aff[nfid] *= 1.0 + OVERLAP_BONUS * (k_shared - 1)
+
+        # Fans you follow on Bandcamp are hand-picked taste neighbors (not in
+        # a focused seed mode: they'd pull the feed away from the playlist).
         followed_fans = 0
         try:
             prior = FOLLOWED_FAN_PRIOR * (max(neighbor_aff.values()) if neighbor_aff
                                           else log_C)
-            rows = api.all_following(fan_id_int, "fans", cookie=cookie, max_pages=1)
+            rows = [] if focused else api.all_following(
+                fan_id_int, "fans", cookie=cookie, max_pages=1)
             for f in (rows if isinstance(rows, list) else [])[:FOLLOWED_FANS_MAX]:
                 nfid = f.get("fan_id") if isinstance(f, dict) else None
                 if nfid and nfid != fan_id_int:
@@ -693,6 +1251,8 @@ def build_feed(
         #    w = neighbor_aff * iuf_u * idf_v * gb * rec  (x WISHLIST_INTENT_MULT
         #    for a wishlist-sourced co-occurrence).
         # ------------------------------------------------------------------
+        if owned_more is not None:      # older purchases: never recommend them
+            owned |= owned_more() or set()
         cand: dict = {}
         # Signal (3): label co-occurrence across the mined neighbors (taste-
         # weighted by each neighbor's affinity). Used to detect labels that
@@ -700,7 +1260,8 @@ def build_feed(
         label_cooccur: dict = {}
         label_cooccur_max = 0.0
 
-        def _scan_item(it, naff, iuf_u, nname, is_wishlist, tracklists=None):
+        def _scan_item(it, naff, iuf_u, nname, is_wishlist, tracklists=None,
+                       nseeds=()):
             """Fold one neighbor item (collection or wishlist) into `cand`.
 
             Returns nothing; mutates the enclosing `cand` / `label_cooccur`.
@@ -726,6 +1287,8 @@ def build_feed(
             bname = bname.strip().lower() if isinstance(bname, str) else ""
             if bname and bname in excl_names:
                 return
+            if excl_artist_urls and _artist_url_excluded(it.get("band_url")):
+                return
             # Hard filter: when excluding DJ-sets/comps, drop them before
             # they ever enter `cand` (so they can't be scored or surfaced).
             if exclude_djsets and _is_djset_or_comp(
@@ -743,6 +1306,8 @@ def build_feed(
             else:
                 rec = 1.0
             w = naff * iuf_u * idf_v * gb * rec
+            # Freshness: a release out in the last FRESH_DAYS gets a lift.
+            w *= freshness_mult(it, now)
             # Signal (1): a wishlist co-occurrence is forward-looking intent.
             if is_wishlist:
                 w *= WISHLIST_INTENT_MULT
@@ -780,10 +1345,18 @@ def build_feed(
                     "wishlist_cooccur": 0,
                     "free": _is_free_or_nyp(it),
                     "names": [],
+                    "tags": _clean_tags(it.get("tags")),
+                    "seed_votes": {},
                 }
                 cand[key] = entry
             entry["score"] += w
             entry["cooccur"] += 1
+            # Credit the seeds that led to this neighbor (split evenly).
+            if nseeds:
+                share = w / len(nseeds)
+                sv = entry["seed_votes"]
+                for sk in nseeds:
+                    sv[sk] = sv.get(sk, 0.0) + share
             if is_wishlist:
                 entry["wishlist_cooccur"] += 1
             # Once any neighbor shows it free/NYP, keep that (best-effort OR).
@@ -818,7 +1391,8 @@ def build_feed(
                 return api.wishlist_items(nfid, count=40, cookie=cookie)
             return api.collection_items(nfid, count=per_neighbor, cookie=cookie)
 
-        neighbor_resps = _pmap(_fetch_neighbor, jobs, label="neighbor fetch")
+        neighbor_resps = _pmap(_in_budget(_fetch_neighbor), jobs,
+                               label="neighbor fetch")
         wishlist_calls = 0
         for (nfid, naff, is_wl), resp in zip(jobs, neighbor_resps):
             if resp is None:
@@ -832,12 +1406,17 @@ def build_feed(
                          f"for {nfid}: {resp.get('error')}")
                 continue
             nname = neighbor_name.get(nfid) or "a fan"
-            iuf_u = 1.0 / math.log2(2 + len(items))  # prolific-collector downweight
+            # Prolific-collector downweight, by the fan's ESTIMATED collection
+            # size (not just this page), so mega-collectors who own a bit of
+            # everything don't dominate the overlap.
+            size = neighbor_size.get(nfid) or fan_size_estimate(resp, items)
+            iuf_u = 1.0 / math.log2(2 + max(len(items), size))
             tls = resp.get("tracklists")
             if not isinstance(tls, dict):
                 tls = None
             for it in items:
-                _scan_item(it, naff, iuf_u, nname, is_wishlist=is_wl, tracklists=tls)
+                _scan_item(it, naff, iuf_u, nname, is_wishlist=is_wl, tracklists=tls,
+                           nseeds=neighbor_seeds.get(nfid, ()))
 
         total_candidates = len(cand)
         _log(
@@ -925,13 +1504,31 @@ def build_feed(
             # weighs most); softly demote artists you skip. Genre-level
             # engagement is already folded into `genreW` above, so this is
             # artist-only to avoid double-counting.
+            a = entry.get("artist")
+            a = a.strip().lower() if isinstance(a, str) else ""
+            av = eng_artist.get(a, 0.0) if (a and eng_artist) else 0.0
             if eng_artist:
-                a = entry.get("artist")
-                a = a.strip().lower() if isinstance(a, str) else ""
-                av = eng_artist.get(a, 0.0) if a else 0.0
                 if av:
                     entry["score"] *= 1.0 + ENGAGE_ARTIST_BOOST * max(
                         -1.0, min(1.0, av / eng_art_norm))
+
+            # --- Signal: TASTE profile from likes / playlists (C5) ---------
+            # Artist / label-page co-occurrence across several liked or
+            # playlisted items, plus tag affinity. Remembered for `why`.
+            if taste:
+                tm, hint = taste_multiplier(entry, prof)
+                entry["score"] *= tm
+                entry["_hint"] = hint
+
+            # --- Signal: quick SKIPS of this artist (in-app) ----------------
+            # Skips already feed the (net) artist affinity above; when that net
+            # is negative the artist was demoted there, so don't demote it a
+            # second time. This catches the case the net hides: an artist you
+            # liked once but keep skipping.
+            if eng_skip and av >= 0:
+                sk_n = eng_skip.get(a, 0.0) if a else 0.0
+                if sk_n >= 0.5:
+                    entry["score"] *= SKIP_PENALTY ** min(SKIP_PENALTY_MAX, sk_n)
 
         # ------------------------------------------------------------------
         # 6c) free_only REAL VERIFICATION (authoritative, replaces heuristic).
@@ -963,32 +1560,31 @@ def build_feed(
             confirmed: list = []
             # Verify in score order, a small batch at a time (pages fetched
             # concurrently), re-checking the stop conditions between batches.
-            queue = [e for e in verify_order if _norm_url(e.get("releaseUrl"))]
+            queue = [(e, nu) for e, nu in
+                     ((e, _norm_url(e.get("releaseUrl"))) for e in verify_order) if nu]
             pos = 0
             while (pos < len(queue) and free_kept < want
                    and free_checked < FREE_VERIFY_HARD_CAP):
                 room = FREE_VERIFY_HARD_CAP - free_checked
-                batch, to_fetch = [], []
+                batch, to_fetch, fetching = [], [], set()
                 while pos < len(queue) and len(to_fetch) < min(MAX_WORKERS, room):
-                    e = queue[pos]
+                    e, nu = queue[pos]
                     pos += 1
-                    batch.append(e)
-                    nu = _norm_url(e.get("releaseUrl"))
-                    if nu not in free_status_cache and nu not in {
-                            _norm_url(x.get("releaseUrl")) for x in to_fetch}:
-                        to_fetch.append(e)
+                    batch.append((e, nu))
+                    if nu not in free_status_cache and nu not in fetching:
+                        fetching.add(nu)
+                        to_fetch.append((e, nu))
                 statuses = _pmap(
-                    lambda e: bandcamp_bot.release_free_status(
-                        e["releaseUrl"], cookie=cookie),
+                    lambda en: bandcamp_bot.release_free_status(
+                        en[0]["releaseUrl"], cookie=cookie),
                     to_fetch, label="free verify")
                 free_checked += len(to_fetch)
-                for e, status in zip(to_fetch, statuses):
-                    free_status_cache[_norm_url(e.get("releaseUrl"))] = (
-                        status if isinstance(status, dict) else {})
-                for entry in batch:
+                for (_e, nu), status in zip(to_fetch, statuses):
+                    free_status_cache[nu] = status if isinstance(status, dict) else {}
+                for entry, nu in batch:
                     if free_kept >= want:
                         break
-                    status = free_status_cache.get(_norm_url(entry.get("releaseUrl"))) or {}
+                    status = free_status_cache.get(nu) or {}
                     if status.get("free") is True:
                         # Stamp verified price/currency so the UI shows the truth.
                         entry["verified_free"] = True
@@ -1043,6 +1639,38 @@ def build_feed(
             ) * (NEIGHBOR_PENALTY ** solo_count.get(_solo(entry), 0))
             return entry["score"] * pen
 
+        # Hard caps (on top of the soft penalties): at most MAX_PER_ARTIST
+        # picks per artist and MAX_PER_LABEL per real label, in every phase.
+        art_count: dict = {}
+
+        def _artist_key(entry):
+            a = entry.get("artist")
+            a = a.strip().lower() if isinstance(a, str) else ""
+            return entry.get("band_id") if entry.get("band_id") is not None else (a or None)
+
+        def _capped(entry):
+            ak, lk = _artist_key(entry), _label_key(entry)
+            return ((ak is not None and art_count.get(ak, 0) >= MAX_PER_ARTIST)
+                    or (lk is not None and label_count.get(lk, 0) >= MAX_PER_LABEL))
+
+        def _take(entry):
+            selected.append(entry)
+            picked_ids.add(entry["_key"])
+            bid, gid = entry.get("band_id"), entry.get("genre_id")
+            if bid is not None:
+                band_count[bid] = band_count.get(bid, 0) + 1
+            if gid is not None:
+                genre_count[gid] = genre_count.get(gid, 0) + 1
+            lk = _label_key(entry)
+            if lk is not None:
+                label_count[lk] = label_count.get(lk, 0) + 1
+            ak = _artist_key(entry)
+            if ak is not None:
+                art_count[ak] = art_count.get(ak, 0) + 1
+            solo = _solo(entry)
+            if solo:
+                solo_count[solo] = solo_count.get(solo, 0) + 1
+
         # Greedy exploit fill: re-evaluate penalties against already-selected.
         # Penalties only ever shrink a score (eff <= score) and `remaining` is
         # sorted by score desc, so we can stop scanning as soon as a raw score
@@ -1050,6 +1678,9 @@ def build_feed(
         # max() scan, at a fraction of the cost on big candidate pools.
         remaining = list(ranked)
         while remaining and len(selected) < n_exploit:
+            remaining = [e for e in remaining if not _capped(e)]
+            if not remaining:
+                break
             best_i, best_eff = 0, -1.0
             for i, e in enumerate(remaining):
                 if e["score"] <= best_eff:
@@ -1057,21 +1688,7 @@ def build_feed(
                 v = _eff(e)
                 if v > best_eff:
                     best_i, best_eff = i, v
-            best = remaining.pop(best_i)
-            selected.append(best)
-            picked_ids.add(best["_key"])
-            bid = best.get("band_id")
-            gid = best.get("genre_id")
-            if bid is not None:
-                band_count[bid] = band_count.get(bid, 0) + 1
-            if gid is not None:
-                genre_count[gid] = genre_count.get(gid, 0) + 1
-            lk = _label_key(best)
-            if lk is not None:
-                label_count[lk] = label_count.get(lk, 0) + 1
-            solo = _solo(best)
-            if solo:
-                solo_count[solo] = solo_count.get(solo, 0) + 1
+            _take(remaining.pop(best_i))
 
         # ------------------------------------------------------------------
         # 8) EXPLORATION — fill the reserved ~15% from the NEXT band of
@@ -1087,6 +1704,7 @@ def build_feed(
                 e
                 for e in ranked[lo:hi]
                 if e["_key"] not in picked_ids and e["score"] > 0.0
+                and not _capped(e)
             ]
             take = min(n_explore, len(pool))
             for _ in range(take):
@@ -1102,8 +1720,8 @@ def build_feed(
                         chosen = e
                         break
                 pool.remove(chosen)
-                selected.append(chosen)
-                picked_ids.add(chosen["_key"])
+                _take(chosen)
+                pool = [e for e in pool if not _capped(e)]
 
         # ------------------------------------------------------------------
         # 8b) BACKFILL — exploitation fills n_exploit picks and exploration
@@ -1116,10 +1734,9 @@ def build_feed(
             for entry in ranked:
                 if len(selected) >= limit:
                     break
-                if entry["_key"] in picked_ids:
+                if entry["_key"] in picked_ids or _capped(entry):
                     continue
-                selected.append(entry)
-                picked_ids.add(entry["_key"])
+                _take(entry)
 
         # ------------------------------------------------------------------
         # 9) Materialize output tracks with human-readable reasons.
@@ -1160,8 +1777,15 @@ def build_feed(
                     "score": entry["score"],
                     "cooccur": cooccur,
                     "reason": reason,
+                    "why": why_for(entry, seed_meta, entry.get("_hint")) or reason,
+                    "_seed": max(entry["seed_votes"].items(), key=lambda kv: kv[1])[0]
+                    if entry.get("seed_votes") else None,
                 }
             )
+        # Interleave so one artist / one driving seed never plays back to back.
+        tracks = interleave(tracks)
+        for t in tracks:
+            t.pop("_seed", None)
 
         # Free-first top-up: collaborative neighbors mostly BOUGHT music (paid), so a
         # free-only feed comes up short. Fill the rest with genre-matched free/NYP
@@ -1233,6 +1857,9 @@ def build_feed(
                     if (isinstance(r_artist, str)
                             and r_artist.strip().lower() in excl_names):
                         continue
+                    if excl_artist_urls and _artist_url_excluded(
+                            getattr(r, "label_url", None)):
+                        continue
                     if not getattr(r, "preview_stream", None):
                         continue
                     if exclude_djsets and _is_djset_or_comp(
@@ -1256,6 +1883,7 @@ def build_feed(
                         "n_tracks": getattr(r, "track_count", None),
                         "stream": r.preview_stream, "score": 0.0, "cooccur": 0,
                         "reason": f"Free {tag.replace('-', ' ')} pick",
+                        "why": f"Free {tag.replace('-', ' ')} pick in your genres",
                     })
                 _log(f"free top-up: feed now {len(tracks)} tracks")
             except Exception as e:  # noqa: BLE001 — optional extra, logged
@@ -1274,6 +1902,9 @@ def build_feed(
                 "free_kept": free_kept,
                 "followed_fans": followed_fans,
                 "focus": sorted(focus_set),
+                "seed_mode": seed_mode,
+                "taste_seeds": len(taste_used),
+                "budget_hit": budget_hit[0],
             },
         }
     except Exception as e:  # noqa: BLE001 — absolute backstop, never raise

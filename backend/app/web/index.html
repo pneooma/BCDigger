@@ -8,6 +8,8 @@
 <title>Bandcamp Digger</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml" />
 <link rel="stylesheet" href="/styles.css" />
+<!-- cover art host: open the connection while the app boots (no-op offline) -->
+<link rel="preconnect" href="https://f4.bcbits.com" />
 </head>
 <body>
 <div class="app">
@@ -60,7 +62,7 @@
     <div class="topbar">
       <button type="button" class="pill icon" id="sideBtn" title="Hide sidebar (B)" aria-label="Hide sidebar" aria-controls="sidePanel" aria-pressed="false"></button>
       <button type="button" class="pill" id="backBtn" title="Back" aria-label="Back" style="display:none"></button>
-      <div class="search" role="search"><span id="searchIc" aria-hidden="true"></span><input id="q" type="search" aria-label="Search Bandcamp (press / to focus)" placeholder="Search artists, labels, releases, fans…  ( / )" autocomplete="off" /></div>
+      <div class="search" role="search"><span id="searchIc" aria-hidden="true"></span><input id="q" type="search" aria-label="Search Bandcamp (press / to focus)" placeholder="Search artists, tracks, albums, tags…  ( / )" autocomplete="off" /></div>
       <div class="seg" id="scope" role="group" aria-label="Release scope" title="Show all releases, or only free / name-your-price">
         <button type="button" data-v="all">All</button><button type="button" data-v="free">Free</button>
       </div>
@@ -76,12 +78,14 @@
     <div class="content">
       <div class="hero" id="hero">
         <div class="big" id="heroIcon"></div>
-        <div class="herotxt"><div class="kicker" id="heroKicker"></div><h1 id="heroTitle">Bandcamp Digger</h1><p id="heroSub">Pick a station or hit Surprise me.</p>
-          <div class="heroacts"><button class="play-all" id="playAll" style="display:none">Play all</button><span id="heroActs"></span><button type="button" class="btn heardbtn" id="heardBtn" style="display:none" aria-pressed="false"></button><button type="button" class="btn fltbtn" id="fltBtn" style="display:none" aria-pressed="false"></button></div></div>
+        <div class="herotxt"><div class="kicker" id="heroKicker"></div><h1 id="heroTitle">Bandcamp Digger</h1><p id="heroSub">Pick a station or hit Surprise me.</p></div>
+        <div class="heroacts" role="group" aria-label="Page actions"><button type="button" class="play-all" id="playAll" style="display:none">Play all</button><span id="heroActs"></span><button type="button" class="btn heromore" id="heroMore" hidden aria-haspopup="menu" aria-label="More actions" title="More actions"></button></div>
       </div>
-      <div class="toolbar" id="toolbar"></div>
+      <!-- one slim chip row: filter switch, listened switch, then the view's own controls (#toolbar) -->
+      <div class="hbar" id="hbar" hidden><button type="button" class="btn fltbtn" id="fltBtn" style="display:none" aria-pressed="false"></button><button type="button" class="btn heardbtn" id="heardBtn" style="display:none" aria-pressed="false"></button><div class="toolbar" id="toolbar" role="group" aria-label="View options"></div></div>
+      <div class="chips" id="chips"></div>
       <div class="filters" id="filters">
-        <div><label for="fTags">Genres (comma)</label><input id="fTags" placeholder="ambient, techno"></div>
+        <div><label for="fTags">Genres (any of them)</label><input id="fTags" placeholder="ambient, techno"></div>
         <div><label for="fSlice">Sort</label><select id="fSlice"><option value="new">Newest</option><option value="top">Best-selling</option><option value="rec">Recommended</option><option value="rand">Random</option></select></div>
         <div><label for="fGeo">Dig location</label><select id="fGeo"><option value="0" selected>Anywhere</option><option value="2950159">Berlin</option><option value="4990729">Detroit</option><option value="2643743">London</option><option value="1850147">Tokyo</option><option value="4887398">Chicago</option><option value="2988507">Paris</option><option value="5128581">New York</option><option value="5368361">Los Angeles</option><option value="2759794">Amsterdam</option><option value="2654675">Bristol</option><option value="2643123">Manchester</option><option value="2267057">Lisbon</option><option value="2648579">Glasgow</option></select></div>
         <div><label for="fLoc">Locations (any)</label><input id="fLoc" placeholder="Berlin, Japan"></div>
@@ -91,7 +95,6 @@
         <div class="chk"><label style="text-transform:none"><input type="checkbox" id="fShuffle" checked> Shuffle</label>
           <label style="text-transform:none"><input type="checkbox" id="fPrev" checked> Has preview</label></div>
       </div>
-      <div class="chips" id="chips"></div>
       <div class="rows" id="rows"></div>
       <div class="sr-only" id="srStatus" role="status" aria-live="polite"></div>
     </div>
@@ -118,7 +121,7 @@
       <div class="vol" id="vol" role="slider" tabindex="0" aria-label="Volume" aria-valuemin="0" aria-valuemax="100" aria-valuenow="85" aria-valuetext="85%"><div class="vf" id="vf" style="width:85%"></div></div>
     </div>
     </div>
-    <div class="pbar"><button type="button" class="iconbtn" id="npDislike" title="Dislike — exclude this release &amp; skip" aria-label="Dislike: hide this release and skip"></button><button type="button" class="iconbtn lk" id="npLike" title="Like — add to your wishlist (L)" aria-label="Like" aria-pressed="false"></button><span class="tm" id="tCur" aria-hidden="true">0:00</span>
+    <div class="pbar"><button type="button" class="iconbtn" id="npDislike" title="Not for me — never show this artist again, and skip" aria-label="Not for me: hide this artist and skip"></button><button type="button" class="iconbtn lk" id="npLike" title="Like — add to your wishlist (L)" aria-label="Like" aria-pressed="false"></button><span class="tm" id="tCur" aria-hidden="true">0:00</span>
       <div class="seek" id="seek" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0:00"><canvas id="wave" aria-hidden="true"></canvas><div class="buf" id="buf" aria-hidden="true"></div><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>
       <span class="tm" id="tDur" aria-hidden="true">0:00</span>
       <span class="buflbl" id="bufLbl" aria-live="polite"></span><button type="button" class="skimbadge" id="skimBadge" title="Skim mode is on — click to turn off (S)"></button>

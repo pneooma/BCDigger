@@ -24,19 +24,19 @@ private const val TAG = "BcdMedia"
 object WaveArt {
     private const val SIZE = 768
     // Where the Android 13+ media card's seek bar lands on the picture (the card scales the
-    // art to its width W and centres it vertically). The track itself sits at FIXED
+    // art to its width W and centres it vertically). The visible seek track sits at FIXED
     // pixel offsets from the card edges, whatever W is — measured on the Pixel 10 with
-    // this app's 5-action layout: starts 130 px from the left edge, ends 341 px from the
-    // right edge (Like / Not-for-me sit there), 124 px below the card's centre line.
-    // So the picture can only line up for one card width. W varies with how many other
-    // players peek in the carousel beside ours: ~1008 px with none (where Mobile
-    // Digger's 13.0% / 66.1% / 62.5% come from), 882 px in the fully expanded panel
-    // with one peeking, 757 px in the half-pulled shade with two. Aligned for the fully
-    // expanded panel, where the player is normally looked at.
-    private const val CARD_W = 882f
+    // this app's 5-action layout (twice, at W = 882 and W = 758): it starts 129-130 px
+    // from the left edge, ends 341-342 px from the right edge (Like / Not-for-me sit
+    // there), 124.5 px below the card's centre line. So one picture lines up exactly for
+    // one card width only. W shrinks when other apps' (paused) players peek in the
+    // carousel beside ours; with none it's the full carousel width, 1008 px, in the
+    // expanded panel and on the lock screen alike. Aligned for that full-width card —
+    // swiping away other players keeps it exact.
+    private const val CARD_W = 1008f
     private const val SEEK_START = 130f / CARD_W
     private const val SEEK_END = 1f - 341f / CARD_W
-    private const val SEEK_Y = 0.5f + 124f / CARD_W
+    private const val SEEK_Y = 0.5f + 124.5f / CARD_W
     // Half-height of the tallest bar: clear of the artist line above and the card edge below.
     private const val MAX_HALF = 0.056f
 

@@ -3849,9 +3849,8 @@ function syncRowWave(){
   // compilation drop-down that's the highlighted track line, else the playing row.
   ensureCurPeaks();
   const t=curTrack();
-  // the playing row keeps its waveform even when its tracklist is open (one consistent
-  // player: header, action icons, waveform + arrow, then the tracks below)
-  const host=document.querySelector('.rows .trow.playing')||document.querySelector('.albdrop:not(.closing) .albdrop-tr.on')||document.querySelector('.trow.playing');
+  // tracklist open: the waveform sits on the playing track's line in it; else on the row
+  const host=document.querySelector('.albdrop:not(.closing) .albdrop-tr.on')||document.querySelector('.trow.playing');
   document.querySelectorAll('.rowave').forEach(x=>{ if(x.parentElement!==host)x.remove(); });
   if(!host||!t||!t.stream){ RW.row=null; RW.cv=null; drawMiniWave(); watchPlayingRow(null); return; }
   let w=host.querySelector(':scope > .rowave');

@@ -1609,3 +1609,10 @@ html[data-navdir=back]::view-transition-new(main){animation-name:vtInBack}
   .trow.playing:not(:has(> .albdrop-btn:not(.one))) > .rowave{grid-column:1/-1}
 }
 .trow.playing.bigrow + .albdrop > .albdrop-head{display:none}   /* its icons are on the row already */
+
+/* tracklist open (the waveform moved onto the playing track's line): the arrow goes to
+   the end of the action-icon row instead of sitting alone on an empty line */
+@media (max-width:760px){
+  .trow.playing:not(:has(> .rowave)) > .rowacts{grid-column:1/4}
+  .trow.playing:not(:has(> .rowave)) > .albdrop-btn{grid-row:5}
+}

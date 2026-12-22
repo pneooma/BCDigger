@@ -748,6 +748,7 @@ function highlightPlaying(){
     break; } }
   syncAlbumDrop();
   tweenHeights(hs);
+  requestAnimationFrame(fitPlayingRow);   // title / artist of the playing row: at most 2 lines
   reportNowPlaying();
   refreshHeardNote();
 }
@@ -1081,6 +1082,22 @@ const _fitIO=window.IntersectionObserver?new IntersectionObserver(es=>{
 },{root:document.querySelector('.main'),rootMargin:'400px 0px'}):null;
 function fitTitle(e){ if(!e)return; if(_fitIO)_fitIO.observe(e); else fitBatch([e]); }
 function fitAllTitles(){ document.querySelectorAll('.trow .tt, .albdrop-tr .tn').forEach(fitTitle); }
+// The playing row shows its title and artist line in full (they wrap). A line that would
+// take more than two lines gets a slightly smaller font, just enough to fit in two.
+function fitTwoLines(e,min=10.5){
+  if(!e||!e.isConnected||!e.offsetParent)return;
+  e.style.removeProperty('font-size');
+  let px=parseFloat(getComputedStyle(e).fontSize)||15;
+  const lines=()=>{ const lh=parseFloat(getComputedStyle(e).lineHeight)||px*1.25; return e.getBoundingClientRect().height/lh; };
+  for(let i=0;i<24&&px>min&&lines()>2.05;i++){ px-=0.5; e.style.setProperty('font-size',px+'px','important'); }
+}
+function fitPlayingRow(){
+  // rows that stopped playing go back to their usual (single-line) sizing
+  document.querySelectorAll('.trow:not(.playing) > .ti > .ar[style*="font-size"]').forEach(e=>e.style.removeProperty('font-size'));
+  const r=document.querySelector('.rows .trow.playing'); if(!r)return;
+  fitTwoLines(r.querySelector(':scope > .ti > .tt')); fitTwoLines(r.querySelector(':scope > .ti > .ar'));
+}
+{ let _fp=0; window.addEventListener('resize',()=>{ clearTimeout(_fp); _fp=setTimeout(fitPlayingRow,160); }); }
 { let _ft=0; window.addEventListener('resize',()=>{ clearTimeout(_ft); _ft=setTimeout(fitAllTitles,150); }); }
 
 /* ---------- share: tracks, releases, artists & labels ----------
@@ -1216,7 +1233,7 @@ async function renderRelDrop(panel,row,t){
   const head=el('div','albdrop-head');
   head.innerHTML=`<div class="albdrop-acts"></div>`;
   // the release's length goes on the row, after the track count
-  if(secs&&!t.rel_secs){ t.rel_secs=secs; const nt=row.querySelector('.ar .ntr'); if(nt)nt.textContent='· '+ntrLabel(all.length)+' · '+fmtTime(secs); }
+  if(secs&&!t.rel_secs){ t.rel_secs=secs; const nt=row.querySelector('.ar .ntr'); if(nt)nt.textContent='· '+ntrLabel(all.length)+' · '+fmtTime(secs); if(row.classList.contains('playing'))requestAnimationFrame(fitPlayingRow); }
   releaseActIcons(head.querySelector('.albdrop-acts'),row,t,rt,cur&&cur.releaseUrl===t.releaseUrl?cur:(playable[0]||t),false);
   frag.appendChild(head);
   all.forEach((tr,i)=>{ const ok=!!tr.stream, on=ok&&sameTrk(tr,cur);

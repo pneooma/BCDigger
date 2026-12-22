@@ -1616,3 +1616,10 @@ html[data-navdir=back]::view-transition-new(main){animation-name:vtInBack}
   .trow.playing:not(:has(> .rowave)) > .rowacts{grid-column:1/4}
   .trow.playing:not(:has(> .rowave)) > .albdrop-btn{grid-row:5}
 }
+
+/* playing row: the cover fits its 52px column (it was 60px wide and pushed into the
+   gap, leaving the title touching it) */
+@media (max-width:760px){
+  .trow.playing{column-gap:10px}
+  .trow.playing > .artwrap,.trow.playing > .artwrap > .art{width:52px;height:52px}
+}

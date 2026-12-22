@@ -26,7 +26,7 @@ def _migrate_download_dir():
     # (rename, else copy + delete) and drop the old folders once they're empty.
     import shutil
     if os.path.isdir(OLD_DOWNLOAD_DIR):
-        for root, dirs, files in os.walk(OLD_DOWNLOAD_DIR):
+        for root, _dirs, files in os.walk(OLD_DOWNLOAD_DIR):
             dest_root = os.path.join(DOWNLOAD_DIR, os.path.relpath(root, OLD_DOWNLOAD_DIR))
             try:
                 os.makedirs(dest_root, exist_ok=True)
@@ -45,7 +45,7 @@ def _migrate_download_dir():
                         os.remove(src)
                     except OSError as e:
                         print("[bcd_android] couldn't move", src, e, file=sys.stderr)
-        for root, dirs, files in os.walk(OLD_DOWNLOAD_DIR, topdown=False):
+        for root, _dirs, _files in os.walk(OLD_DOWNLOAD_DIR, topdown=False):
             try:
                 os.rmdir(root)
             except OSError:
@@ -115,7 +115,8 @@ def _load_locked():
             fallback = str(_Native.musicDir()) + "/Bandcamp Digger"
             os.environ["BCD_DOWNLOAD_DIR"] = fallback
             print("[bcd_android] falling back to", fallback, file=sys.stderr)
-        import app.platform_hooks as ph  # noqa: F401  (same module as top-level `platform_hooks`?)
+        # android_entry puts backend/ and backend/app on sys.path, so the hooks
+        # below are the same top-level `platform_hooks` module the server uses.
         _entry = __import__("app.android_entry", fromlist=["x"])
         import platform_hooks
         platform_hooks.install(

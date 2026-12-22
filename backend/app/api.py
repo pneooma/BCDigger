@@ -14,7 +14,7 @@ Standard library only (urllib, json, time) — matches bandcamp_bot.py / server.
 and reuses the same header style (`User-Agent`, optional `Cookie`, and
 `Content-Type: application/json` for POST bodies). All public functions take an
 optional `cookie: str | None` (a raw "k=v; k=v" Cookie header, as produced by
-server.Browser.get_cookie_header) so authenticated calls (collection, wishlist,
+server.BROWSER.cookie_header) so authenticated calls (collection, wishlist,
 ownership flags) work when a session is available.
 
 Endpoints used (method, URL, what we believe it does):
@@ -408,11 +408,6 @@ def _backoff_delay(attempt: int,
     if ra is not None:
         delay = min(max(delay, ra), RETRY_AFTER_CAP)
     return delay
-
-
-def _backoff(attempt: int, http_err: urllib.error.HTTPError | None = None) -> None:
-    """Sleep per _backoff_delay (kept for callers of the old helper)."""
-    time.sleep(_backoff_delay(attempt, http_err))
 
 
 def _norm_tags(tags) -> list[str]:

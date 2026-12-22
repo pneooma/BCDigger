@@ -29,7 +29,6 @@ import imaplib
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -54,7 +53,6 @@ DEFAULTS = {
     "folder": platform_hooks.default_download_dir(), "format": "wav", "unzip": True,
     "imap_host": "", "imap_user": "", "configured": False,
 }
-KEYCHAIN_SERVICE = platform_hooks.KEYCHAIN_SERVICE
 _NO_REVEAL = ("Open your Download/Bandcamp Digger folder in the Files app"
               if platform_hooks.IS_ANDROID
               else "Can't open the file manager on this platform")
@@ -637,10 +635,6 @@ def keychain_set(account: str, password: str) -> bool:
     return platform_hooks.secret_set(account, password)
 
 
-def keychain_delete(account: str) -> None:
-    platform_hooks.secret_delete(account)
-
-
 # --------------------------------------------------------------------------- #
 # HTTP (Bandcamp / bcbits only, redirects included)
 # --------------------------------------------------------------------------- #
@@ -857,10 +851,6 @@ class Downloader:
             if mem:
                 return os.path.join(path, mem)
         return None
-
-    def _history_file(self, url: str):
-        hit = self._hist_hit(self._history_index(), url)
-        return hit[1] if hit else None
 
     def _remember(self, job: dict, suffix: str = "") -> None:
         # LQ previews are remembered as "<key>#lq": they never count as downloaded,

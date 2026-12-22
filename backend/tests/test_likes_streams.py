@@ -103,8 +103,11 @@ class LikeKindTests(unittest.TestCase):
         self.assertEqual([e["title"] for e in server.STATE["collection"]], ["Song B"])
 
     def test_missing_url_rejected(self):
+        before = list(server.STATE["collection"])
         code, d = self.like(action="add", kind="track", track_id=1)
         self.assertEqual(code, 400)
+        self.assertFalse(d.get("ok"))
+        self.assertEqual(server.STATE["collection"], before)
 
 
 class WishlistTrackTests(unittest.TestCase):

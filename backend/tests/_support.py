@@ -43,10 +43,19 @@ import bandcamp_bot  # noqa: E402
 
 
 class _NoLimit:
+    """Stand-in for bandcamp_bot._RateLimiter (same interface, never waits)."""
+
     def acquire(self):
         pass
 
+    def note_throttle(self, retry_after=None):
+        pass
 
-# Never sleep in tests: neutralize the shared rate limiter and the backoff.
+    def note_ok(self):
+        pass
+
+
+# Never sleep in tests: neutralize the shared rate limiter and bandcamp_bot's
+# retry backoff (api.py's retries sleep via time.sleep, which test_api patches).
 bandcamp_bot._LIMITER = _NoLimit()
-api._backoff = lambda *a, **k: None
+bandcamp_bot._backoff = lambda *a, **k: None

@@ -1,15 +1,13 @@
+"""Offline tests for app/platform_hooks.py: env-var paths, Android overrides via
+install(), the non-macOS fallbacks (file-backed secrets in a temp dir) and the
+macOS `open` / `security` calls (subprocess is always mocked)."""
 import os
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-for p in (os.path.join(HERE, "..", "app"), os.path.join(HERE, "..")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-import platform_hooks as ph  # noqa: E402
+import _support  # noqa: F401
+import platform_hooks as ph
 
 
 class PlatformHooksTests(unittest.TestCase):

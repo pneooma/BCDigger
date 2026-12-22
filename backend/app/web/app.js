@@ -7,7 +7,6 @@ const esc=s=>(s??'').toString().replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','
 const fmtTime=s=>{if(!isFinite(s)||s==null)return'0:00';s=Math.floor(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 const PHONE=window.matchMedia('(max-width:760px)');   // phone layout breakpoint (mirrors styles.css)
 const NPUI={full:false};                              // full-screen Now Playing sheet state (phones)
-let _bootNoPlay=false;                                // Android: never autoplay on a fresh launch
 const isAbort=e=>!!e&&e.name==='AbortError';
 const errMsg=(e,fallback)=>(e&&e.message)||(typeof e==='string'&&e)||fallback||'Something went wrong';
 // fetch → JSON. Throws on network failure, non-2xx status, or a non-JSON body, so a
@@ -64,6 +63,9 @@ function exclGate(u,d){
 }
 // The play queue can hold rows fetched before a "Not for me": skip those when they come up.
 const EXCL_OWN_Q=new Set(['liked','playlist','cart','history','listened','tagged','artist','album','following','textsearch','interrupt']);
+// localStorage that never throws (private mode / blocked storage): null / no-op instead.
+const lsGet=k=>{ try{ return localStorage.getItem(k); }catch{ return null; } };
+const lsSet=(k,v)=>{ try{ localStorage.setItem(k,v); }catch{} };
 const jpost=(u,b,opts)=>jfetch(u,{...(opts||{}),method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
 // Toasts float just above the player bar, whatever its height (it grows with the waveform).
 // An optional action ({label,fn}) renders a button (e.g. Retry) inside the toast.
@@ -206,10 +208,10 @@ const FEED_TAXONOMY=[
 ['soundtrack','Soundtrack',['film-music','video-game-music','video-game','ost']],
 ['world','World',['latin','roots','african','tropical','tribal','brazilian','celtic','world-fusion','cumbia','gypsy','new-age','balkan','reggaeton']],
 ];
-const STATION_TAGS=[...new Set(FEED_TAXONOMY.flatMap(([g,l,subs])=>[g,...(subs||[])]))].sort();
+const STATION_TAGS=[...new Set(FEED_TAXONOMY.flatMap(([g,,subs])=>[g,...(subs||[])]))].sort();
 
 /* ---------- scope: All releases vs only free / name-your-price ---------- */
-let SCOPE=(()=>{try{return localStorage.getItem('scope')||'all';}catch{return 'all';}})();
+let SCOPE=lsGet('scope')||'all';
 const freeOnly=()=>SCOPE==='free';
 function renderScope(){ document.querySelectorAll('#scope button').forEach(b=>{ const on=b.dataset.v===SCOPE; b.classList.toggle('on',on); b.setAttribute('aria-pressed',String(on)); }); }
 
@@ -361,7 +363,6 @@ async function loadStationInto(cfg,_seq,emptyMsg,retry){
   if(!tracks.length&&cfg.retryErr){ Q.list=[]; $('playAll').style.display='none'; errorBox($('rows'),'Couldn’t load this station: '+cfg.retryErr,retry); return; }
   if(!tracks.length){ Q.list=[]; stateBox($('rows'),esc(emptyMsg)); $('playAll').style.display='none'; return; }
   Q.list=tracks;renderRows();
-  if(_bootNoPlay){ _bootNoPlay=false; return; }   // first station on launch: show it, don't start audio
   play(0);
 }
 async function playCustomStation(st){
@@ -432,7 +433,7 @@ let _extending=false;
 const audio=$('audio'); audio.volume=.85;
 
 /* ---------- waveform (optional, toggleable; falls back to thin seek line) ---------- */
-const WAVE={on:(()=>{try{const w=localStorage.getItem('wave'); return w==null?document.documentElement.classList.contains('is-android'):w==='1';}catch{return false;}})(), cache:{}, token:0, peaks:null, ctx:null};
+const WAVE={on:(()=>{try{const w=lsGet('wave'); return w==null?document.documentElement.classList.contains('is-android'):w==='1';}catch{return false;}})(), cache:{}, token:0, peaks:null, ctx:null};
 function waveFade(){ if(!WAVE.on)return; const cv=$('wave'); if(cv){ cv.classList.remove('wavefade'); void cv.offsetWidth; cv.classList.add('wavefade'); } }   // restart 1s fade-in on each track's waveform
 // Per-track decision: waveform for tracks up to 30 min (peaks are computed from a
 // low-rate decode, so even long organic-house cuts are cheap); longer ones, and
@@ -455,6 +456,8 @@ function applyWaveMode(){
    (15 s, doubling to 5 min; cleared when the app comes back to the foreground). */
 function streamTid(u){ const s=String(u||''); const m=s.match(/\/mp3-(?:128|v0)\/(\d+)/)||s.match(/[?&]track_id=(\d+)/); return m?m[1]:''; }
 const streamKey=u=>{ const id=streamTid(u); return id?'tid:'+id:String(u||'').split('?')[0]; };
+// Same track object, or the same stream (by track id: list rows and the queue may hold copies).
+const sameStream=(a,b)=>a===b||!!(a&&b&&a.stream&&b.stream&&streamKey(a.stream)===streamKey(b.stream));
 const cachedPeaks=u=>u?WAVE.cache[streamKey(u)]||null:null;
 WAVE.fail={};   // streamKey -> {n, at}
 const waveBackoff=u=>{ const f=WAVE.fail[streamKey(u)]; return !!f&&Date.now()-f.at<Math.min(300000,15000*2**(f.n-1)); };
@@ -558,7 +561,7 @@ if(waveToggle){
   const pbar=waveToggle.closest('.pbar')||document.querySelector('.pbar');
   const apply=()=>{ if(pbar)pbar.classList.toggle('wave-on',WAVE.on); waveToggle.classList.toggle('on',WAVE.on); waveToggle.setAttribute('aria-pressed',String(WAVE.on)); };
   apply();
-  waveToggle.onclick=()=>{ WAVE.on=!WAVE.on; try{localStorage.setItem('wave',WAVE.on?'1':'0');}catch{} waveToggle.classList.toggle('on',WAVE.on); waveToggle.setAttribute('aria-pressed',String(WAVE.on)); applyWaveMode(); };
+  waveToggle.onclick=()=>{ WAVE.on=!WAVE.on; lsSet('wave',WAVE.on?'1':'0'); waveToggle.classList.toggle('on',WAVE.on); waveToggle.setAttribute('aria-pressed',String(WAVE.on)); applyWaveMode(); };
 }
 audio.addEventListener('loadedmetadata',applyWaveMode);
 // The bar changes width (sidebar toggle, window resize): redraw, even while paused.
@@ -592,7 +595,7 @@ audio.addEventListener('loadstart',()=>setBufWait(true));
 audio.addEventListener('waiting',()=>setBufWait(true));
 ['playing','canplay','canplaythrough','emptied','error','pause'].forEach(ev=>audio.addEventListener(ev,()=>setBufWait(false)));
 audio.addEventListener('progress',()=>{ updateBuffer(); if(WAVE.on)drawWave(); });
-audio.addEventListener('durationchange',updateBuffer);   // real duration known → re-decide (>8min flips back to seek line)
+audio.addEventListener('durationchange',updateBuffer);   // real duration known: redraw the buffered ranges
 
 /* ---------- player ----------
    PQ = the ACTIVE play queue. It's independent of the browse view (Q.list): once you
@@ -691,7 +694,7 @@ async function npPrice(t){
   np.textContent='';
   let s; try{ s=await jget('/api/free_check?url='+encodeURIComponent(url)); }catch{ s=null; }
   const info=(s&&s.ok)?{free:s.free,nyp:s.nyp,price:s.price,currency:s.currency}:{};
-  PRICES[url]=info; capObj(PRICES,4000);
+  PRICES[url]=info; capObj(PRICES,PRICES_CAP);
   if(curTrack()===t){ np.textContent=''; setPriceEl(np,info); }
 }
 // Highlight the displayed row whose stream matches the playing track (by stream, not index).
@@ -710,11 +713,11 @@ function highlightPlaying(){
   // The playing row grows (waveform, actions) and the previous one shrinks back: measure
   // both before the change and tween their heights after it, instead of snapping.
   let hs=null;
-  if(MOTION.ok&&t0){ const nr=Q.list.find(r=>r&&(r._row||r._frow)&&(r===t0||(t0.stream&&r.stream&&streamKey(r.stream)===streamKey(t0.stream))));
+  if(MOTION.ok&&t0){ const nr=Q.list.find(r=>r&&(r._row||r._frow)&&sameStream(r,t0));
     const now=nr&&(nr._row||nr._frow); if(now!==_hlRow||!was.includes(now))hs=heightsOf(now?was.concat(now):was); }
   was.forEach(e=>{ e.classList.remove('playing'); e.querySelectorAll('.artwrap > .eq').forEach(x=>x.remove()); });
   const t=t0; if(!t){ syncAlbumDrop(); reportNowPlaying(); tweenHeights(hs); return; }
-  for(let i=0;i<Q.list.length;i++){ const r=Q.list[i]; const rr=r&&(r._row||r._frow); if(rr&&(r===t||(t.stream&&r.stream&&streamKey(r.stream)===streamKey(t.stream)))){ const row=rr; row.classList.add('playing');   // _frow: Following's release row
+  for(let i=0;i<Q.list.length;i++){ const r=Q.list[i]; const rr=r&&(r._row||r._frow); if(rr&&sameStream(r,t)){ const row=rr; row.classList.add('playing');   // _frow: Following's release row
     const aw=row.querySelector('.artwrap'); if(aw&&!aw.querySelector(':scope > .eq'))aw.insertAdjacentHTML('beforeend',EQ_HTML);
     if(_hlRow!==row){ _hlRow=row; row.scrollIntoView({block:'nearest',behavior:MOTION.ok?'smooth':'auto'}); replay(row,'nowpulse'); }   // scroll + pulse only when the playing row changes
     break; } }
@@ -738,7 +741,7 @@ const FILES_APP=()=>ON_ANDROID()?'Files':'Finder';
 var CARTS=[];  // [{id,name,items,created}] from /api/cart
 var CART=[];   // var: every item of every cart, read by actionsOf() from early renders
 let CART_KEYS=new Map();   // item key -> Set of cart ids holding it
-let CART_ACTIVE=(()=>{ try{ return localStorage.getItem('cartActive')||''; }catch{ return ''; } })();
+let CART_ACTIVE=lsGet('cartActive')||'';
 const cartKeyOf=it=>(it&&it.url||'')+'#'+String(it&&it.track||'').trim().toLowerCase();   // = server's _cart_key
 const cartById=id=>CARTS.find(c=>c.id===id);
 const activeCart=()=>cartById(CART_ACTIVE)||CARTS[0]||{id:'default',name:'Cart',items:[]};
@@ -814,6 +817,21 @@ async function cartTap(o,anchor){
     cartUndoToast(n?`Added ${n>1?n+' items ':''}to ${cartNames([c.id])}${o.label?' from '+o.label:''}`:'Already in your cart',undo,{label:'Open cart',fn:()=>navTo(openCart)});
   }catch(e){ failToast('Couldn’t update the cart',e); }
 }
+/* ---------- pickers (carts, like chooser, folders): shared bits ---------- */
+// Capped-height popover next to `anchor` (centred without one): above it by default (the
+// player is at the bottom), else below; `below` (header buttons): below it, right-aligned.
+function placePicker(m,anchor,below){
+  m.style.maxHeight='min(480px,84vh)'; m.style.overflow='auto';
+  const r=anchor&&anchor.isConnected&&anchor.offsetParent?anchor.getBoundingClientRect():null, h=m.offsetHeight, W=window.innerWidth, H=window.innerHeight;
+  const top=!r?(H-h)/2:below?(r.bottom+8+h<=H-8?r.bottom+8:Math.max(8,r.top-h-8)):(r.top-h-8>=8?r.top-h-8:Math.min(r.bottom+8,H-h-8));
+  m.style.top=Math.max(8,top)+'px'; m.style.left=Math.max(8,Math.min(r?(below?r.right-m.offsetWidth:r.left):(W-m.offsetWidth)/2,W-m.offsetWidth-8))+'px';
+}
+// One checkbox line of a picker. state: 'on' | 'some' (a list partly in it) | 'off'. Markup must be safe.
+function pickerCheck(state,nameHTML,metaHTML,extraCls){
+  const b=el('button','cp-cart '+state+(extraCls||'')); b.type='button'; b.setAttribute('role','menuitemcheckbox'); b.setAttribute('aria-checked',state==='on'?'true':state==='some'?'mixed':'false');
+  b.innerHTML=`<span class="cp-box">${state==='off'?'':icon(state==='on'?'check':'minus',2.5)}</span><span class="cp-name">${nameHTML}</span><span class="cp-meta">${metaHTML}</span>`;
+  return b;
+}
 /* The picker: a checkbox per cart (pre-checked where the item already is; a partial
    list shows a dash), a "this track / whole release" switch, and an inline New cart.
    Changes are staged and applied together with Done (one Undo for all of them). */
@@ -861,9 +879,8 @@ function cartPicker(anchor,o){
     if(t&&canScope)who.querySelector('b').textContent=whole?(t.album||(t.rel&&t.rel.title)||t.title||''):(t.title||'');
     list.innerHTML='';
     CARTS.forEach(c=>{ const st=stateIn(c,s), want=staged.has(c.id)?(staged.get(c.id)?'on':'off'):st;
-      const b=el('button','cp-cart '+want+(c.id===fresh?' fresh':'')); b.type='button'; b.setAttribute('role','menuitemcheckbox'); b.setAttribute('aria-checked',want==='on'?'true':want==='some'?'mixed':'false');
-      const tot=Object.entries(cartTotals(c.items||[])).map(([cu,v])=>fmtMoney(v,cu)).join(' + ');
-      b.innerHTML=`<span class="cp-box">${want==='off'?'':icon(want==='on'?'check':'minus',2.5)}</span><span class="cp-name">${esc(c.name)}</span><span class="cp-meta">${(c.items||[]).length}${tot?' · '+esc(tot):''}</span>`;
+      const tot=cartTotalStr(c.items||[]);
+      const b=pickerCheck(want,esc(c.name),`${(c.items||[]).length}${tot?' · '+esc(tot):''}`,c.id===fresh?' fresh':'');
       b.onclick=e=>{ e.stopPropagation(); const next=want!=='on'; if((next?'on':'off')===st&&st!=='some')staged.delete(c.id); else staged.set(c.id,next); draw(); };
       list.appendChild(b); });
     foot.innerHTML='';
@@ -873,20 +890,17 @@ function cartPicker(anchor,o){
     const done=el('button','cp-done'); done.type='button'; done.textContent=changed?'Done':'Close'; done.onclick=e=>{ e.stopPropagation(); apply(); }; foot.appendChild(done);
   }
   draw();
-  document.body.appendChild(m);
-  m.style.maxHeight='min(480px,84vh)'; m.style.overflow='auto';
-  { const r=anchor&&anchor.isConnected&&anchor.offsetParent?anchor.getBoundingClientRect():null, h=m.offsetHeight, W=window.innerWidth, H=window.innerHeight;
-    const top=!r?(H-h)/2:r.top-h-8>=8?r.top-h-8:Math.min(r.bottom+8,H-h-8);   // above the button (player is at the bottom), else below
-    m.style.top=Math.max(8,top)+'px'; m.style.left=Math.max(8,Math.min(r?r.left:(W-m.offsetWidth)/2,W-m.offsetWidth-8))+'px'; }
+  document.body.appendChild(m); placePicker(m,anchor,false);
   const f=m.querySelector('.cp-cart'); if(f&&!PHONE.matches)f.focus();
   return m;
 }
 // Wire a cart button: tap = cartTap, hold / right-click = picker; its look follows the carts.
+const CART_HOLD_MS=480;
 function bindCartBtn(b,o){
   if(!b)return b; b._cartO=o; b.dataset.cartbtn='1';
   let tm=0, held=false;
   const pick=()=>{ held=true; haptic(); const m=cartPicker(b,o); if(m)m._hold=b; };   // the click that ends a hold must not close it
-  b.addEventListener('pointerdown',e=>{ held=false; if(e.button)return; clearTimeout(tm); tm=setTimeout(pick,480); });
+  b.addEventListener('pointerdown',e=>{ held=false; if(e.button)return; clearTimeout(tm); tm=setTimeout(pick,CART_HOLD_MS); });
   ['pointerup','pointerleave','pointercancel'].forEach(ev=>b.addEventListener(ev,()=>clearTimeout(tm)));
   b.addEventListener('contextmenu',e=>{ e.preventDefault(); e.stopPropagation(); clearTimeout(tm); if(!held)pick(); });
   b.onclick=e=>{ e.stopPropagation(); if(held){ held=false; return; } cartTap(o,b); };
@@ -906,8 +920,8 @@ const CART_TIPS=['Add to cart — hold or right-click to choose carts','In your 
 async function cartResolve(it){
   try{
     if(it.track&&!it.track_url){
-      const d=await jget('/api/tracks?url='+encodeURIComponent(it.url)); const norm=x=>String(x||'').toLowerCase().replace(/\s+/g,' ').trim();
-      const hit=(d.tracks||[]).find(x=>norm(x.title)===norm(it.track))||(d.tracks||[]).find(x=>norm(x.title).includes(norm(it.track)));
+      const d=await jget('/api/tracks?url='+encodeURIComponent(it.url));
+      const hit=(d.tracks||[]).find(x=>normT(x.title)===normT(it.track))||(d.tracks||[]).find(x=>normT(x.title).includes(normT(it.track)));
       if(hit&&hit.url)it.track_url=hit.url;
     }
     const P=await jget('/api/free_check?url='+encodeURIComponent(it.track_url||it.url));
@@ -927,11 +941,11 @@ function cartBar(){
     CARTS.forEach(c=>{ const b=el('button'); b.type='button'; b.setAttribute('role','tab'); const on=c.id===activeCart().id;
       b.innerHTML=`${esc(c.name)} <span class="n">${(c.items||[]).length}</span>`; b.classList.toggle('on',on); b.setAttribute('aria-selected',String(on));
       const tot=cartTotalStr(c.items||[]); if(tot)b.title=tot;
-      b.onclick=()=>{ if(on)return; CART_ACTIVE=c.id; try{ localStorage.setItem('cartActive',c.id); }catch{} openCart(); }; seg.appendChild(b); });
+      b.onclick=()=>{ if(on)return; CART_ACTIVE=c.id; lsSet('cartActive',c.id); openCart(); }; seg.appendChild(b); });
     bar.appendChild(seg); }
   const nb=el('button','tchip'); nb.type='button'; nb.innerHTML=icon('plus')+'New cart'; nb.title='Start another cart (e.g. one per label, gig or payday)';
   nb.onclick=async()=>{ const name=await askText({title:'New cart',icon:'cart',ok:'Create cart',placeholder:'e.g. Payday, Label orders, Gig prep',max:80}); if(!name||!name.trim())return;
-    try{ const d=await cartCall({action:'create',name:name.trim()}); CART_ACTIVE=d.id; try{ localStorage.setItem('cartActive',d.id); }catch{} openCart(); }catch(e){ failToast('Couldn’t create the cart',e); } };
+    try{ const d=await cartCall({action:'create',name:name.trim()}); CART_ACTIVE=d.id; lsSet('cartActive',d.id); openCart(); }catch(e){ failToast('Couldn’t create the cart',e); } };
   bar.appendChild(nb);
   return bar;
 }
@@ -1022,10 +1036,7 @@ async function downloadTracks(list,label){
   if(!rels.length){ toast('Nothing to download here'); return; }
   if(!(await askConfirm({title:`Download ${rels.length} track${rels.length!==1?'s':''}?`,icon:'download',ok:'Download',body:`From ${esc(label||'this list')}. Free and name-your-price tracks download in your format; paid ones are saved as [LQ] 128 kbps previews to try before buying.`})))return;
   if(!(await ensureDlSetup()))return;
-  try{ const d=await jpost('/api/dl/enqueue',{releases:rels}); DLJOBS=d.jobs||DLJOBS; DLJOBS.forEach(j=>{ if(!(j.id in DL_SEEN))DL_SEEN[j.id]='new'; });
-    rels.forEach(r=>beacon('download',{releaseUrl:r.url,title:r.title,artist:r.artist}));
-    toggleDlPanel(true); pollDl(true); toast(`Queued ${rels.length} downloads`); }
-  catch(e){ failToast('Couldn’t queue the downloads',e); }
+  await queueDownloads(rels,()=>rels.forEach(r=>beacon('download',{releaseUrl:r.url,title:r.title,artist:r.artist})));
 }
 
 /* ---------- track names: up to 2 lines; longer ones shrink to fit 2 lines ---------- */
@@ -1104,8 +1115,9 @@ const ALBUM_TRACKS={};              // releaseUrl -> Promise<api/tracks result>
 let _relThru=true;    // false while handing back from a played-through release
 const ALBUM_DONE={};   // resolved track lists (sync lookups from next())
 const ALBUM_TTL=30*60e3;   // tracklists carry signed stream URLs that expire: re-read after a while
+const ALBUM_CACHE_CAP=150;   // release tracklists kept in memory
 const albumTracks=url=>{ const c=ALBUM_DONE[url]; if(c&&Date.now()-(c._at||0)>ALBUM_TTL){ delete ALBUM_DONE[url]; delete ALBUM_TRACKS[url]; } return _albumTracks(url); };
-const _albumTracks=url=>(ALBUM_TRACKS[url]||=jget('/api/tracks?url='+encodeURIComponent(url)).then(d=>{ if(!d||!d.ok){ delete ALBUM_TRACKS[url]; return null; } d._at=Date.now(); ALBUM_DONE[url]=d; capObj(ALBUM_DONE,150); capObj(ALBUM_TRACKS,150); return d; }).catch(()=>{ delete ALBUM_TRACKS[url]; return null; }));
+const _albumTracks=url=>(ALBUM_TRACKS[url]||=jget('/api/tracks?url='+encodeURIComponent(url)).then(d=>{ if(!d||!d.ok){ delete ALBUM_TRACKS[url]; return null; } d._at=Date.now(); ALBUM_DONE[url]=d; capObj(ALBUM_DONE,ALBUM_CACHE_CAP); capObj(ALBUM_TRACKS,ALBUM_CACHE_CAP); return d; }).catch(()=>{ delete ALBUM_TRACKS[url]; return null; }));
 const relTrackCount=t=>(t&&(t.n_tracks||(PRICES[t.releaseUrl]&&PRICES[t.releaseUrl].n_tracks)))||0;
 const NODROP_VIEWS=new Set(['album','artist']);   // these already list every track of each release (Following uses release rows + drop-down)
 const canDrop=t=>!!(t&&t.releaseUrl)&&!NODROP_VIEWS.has(view.type);
@@ -1223,7 +1235,10 @@ function syncAlbumDrop(){
   const big=BIGROW_VIEWS.has(view.type);
   if(row._drop){ if(!big&&ALBUM_DROP_OPEN)row._drop.classList.add('auto'); syncRowWave(); return; }
   if(big){ if(!row.classList.contains('bigrow'))mountBigRow(row,t); syncRowWave(); return; }
-  if(!t.releaseUrl||NODROP_VIEWS.has(view.type)){ syncRowWave(); return; }
+  // Album / artist pages already list every track: the playing row gets the same
+  // player as Free Finds' singles — action icons + waveform on the row itself.
+  if(NODROP_VIEWS.has(view.type)){ if(t.releaseUrl&&!row.classList.contains('bigrow'))mountBigRow(row,t); syncRowWave(); return; }
+  if(!t.releaseUrl){ syncRowWave(); return; }
   const n=relTrackCount(t);
   if(n===1){ if(!row.classList.contains('bigrow'))mountBigRow(row,t); syncRowWave(); return; }   // single: actions + waveform on the row itself
   if(!ALBUM_DROP_OPEN){ syncRowWave(); return; }
@@ -1246,10 +1261,10 @@ function refreshAlbumDropMarks(panel){
     li.classList.toggle('on',on); const n=li.querySelector('.n'); if(n)n.innerHTML=on?EQ_HTML:String(i+1);
     li.title=on?'Now playing':'Play from this track to the end of the release, then continue the list'; });
 }
-const skeyOf=u=>streamKey(u);   // a track's identity: its track id (stream URLs carry per-request tokens, and stream_redirect URLs differ only in the query)
 const normT=x=>String(x||'').toLowerCase().replace(/\s+/g,' ').trim();
+const prettySlug=g=>String(g).split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ');   // "deep-house" -> "Deep House"
 function sameTrk(a,b){ if(!a||!b)return false;
-  if(a.stream&&b.stream&&skeyOf(a.stream)===skeyOf(b.stream))return true;
+  if(a.stream&&b.stream&&streamKey(a.stream)===streamKey(b.stream))return true;
   return a.releaseUrl===b.releaseUrl&&!!b.title&&(normT(a.title)===normT(b.title)||normT(a.title).replace(/^.+? [-–—] /,'')===normT(b.title)); }
 // A release's tracks as playable track objects (shared by the drop-down and next()).
 function relTrackObjs(d,t){
@@ -1259,9 +1274,7 @@ function relTrackObjs(d,t){
 }
 // Buy / download one track of a release (drop-down line).
 function relTrackDlMenu(anchor,tr){
-  closeMenu(); const m=el('div','menu'); _menu=m;
-  const hdr=el('div','menuhdr'); hdr.textContent=tr.title||'Track'; m.appendChild(hdr);
-  const add=(ic,label,fn)=>{ const x=el('button'); x.type='button'; x.innerHTML=icon(ic)+' '+label; x.onclick=e=>{ e.stopPropagation(); closeMenu(); fn(); }; m.appendChild(x); };
+  const m=newMenu(tr.title||'Track'), add=(ic,label,fn)=>menuItem(m,ic,label,fn);
   const P=PRICES[tr.releaseUrl]||(tr.rel&&tr.rel.price_info);
   add('external','Buy this track on Bandcamp',()=>openExt(tr.trackUrl||tr.releaseUrl));
   { const o={get:()=>tr,whole:false,exact:true}, inC=cartSubject(o).on;
@@ -1274,7 +1287,6 @@ function relTrackDlMenu(anchor,tr){
 // Every release action as one row of icons (drop-down header, big playlist row).
 // `trk` is the playing track; in a playlist (`own`) cart / download act on that track.
 function releaseActIcons(acts,row,t,rt,trk,own){
-  const fwd=cls=>()=>{ const b=row.querySelector('.acts .'+cls); if(b)b.click(); };
   const ab=(ic,lbl,tip,fn,on)=>{ const b=el('button','iconbtn'+(on?' on':'')); b.type='button'; b.innerHTML=icon(ic)+`<span class="albl">${esc(lbl)}</span>`; b.title=tip; b.setAttribute('aria-label',tip); b.onclick=e=>{ e.stopPropagation(); fn(e); }; acts.appendChild(b); return b; };
   // Like / Not for me live on the row itself (its button grid) — not repeated here.
   { const sk=ab('next','Skim','Skim on/off — play a slice of each track, then move on (S)',()=>toggleSkim(),SKIM.on);
@@ -1294,10 +1306,10 @@ function releaseActIcons(acts,row,t,rt,trk,own){
   // the small "?" that shows / hides a label under every icon (remembered)
   const q=el('button','iconbtn albl-toggle'); q.type='button'; q.innerHTML=icon('info')+'<span class="albl">Hide labels</span>';
   const sync=()=>{ const on=document.documentElement.classList.contains('act-labels'); q.title=on?'Hide the button labels':'What do these buttons do? Show labels'; q.setAttribute('aria-label',q.title); q.setAttribute('aria-pressed',String(on)); q.classList.toggle('on',on); };
-  q.onclick=e=>{ e.stopPropagation(); const on=!document.documentElement.classList.contains('act-labels'); document.documentElement.classList.toggle('act-labels',on); try{ localStorage.setItem('actLabels',on?'1':'0'); }catch{} document.querySelectorAll('.albl-toggle').forEach(x=>x.dispatchEvent(new Event('bcd-sync'))); };
+  q.onclick=e=>{ e.stopPropagation(); const on=!document.documentElement.classList.contains('act-labels'); document.documentElement.classList.toggle('act-labels',on); lsSet('actLabels',on?'1':'0'); document.querySelectorAll('.albl-toggle').forEach(x=>x.dispatchEvent(new Event('bcd-sync'))); };
   q.addEventListener('bcd-sync',sync); sync(); acts.appendChild(q);
 }
-try{ if(localStorage.getItem('actLabels')==='1')document.documentElement.classList.add('act-labels'); }catch{}
+try{ if(lsGet('actLabels')==='1')document.documentElement.classList.add('act-labels'); }catch{}
 // Playlists (incl. Downloaded) show only the tracks you added: the playing row grows
 // into one big row — its header, the action icons and the waveform — no auto drop-down
 // (the chevron still opens the release's full tracklist on demand).
@@ -1621,6 +1633,7 @@ $('npSup').onclick=()=>{ const t=curTrack(); if(t)navTo(()=>openSupporters(t)); 
 
 /* ---------- price labels ---------- */
 const PRICES={};   // releaseUrl -> {free,nyp,price,currency}
+const PRICES_CAP=4000;   // cached price checks kept (oldest dropped)
 // "5.00 EUR", "1,500 JPY" — the amount with its currency code next to it (locale-aware digits).
 const _moneyFmt={};   // currency -> Intl.NumberFormat (building one costs ~1 ms; a list renders dozens of prices)
 function fmtMoney(amount,currency){
@@ -1668,7 +1681,7 @@ function fmtKinds(t){
 // "2019-02-08"), else a My Feed / Following story date. 0 when unknown.
 function yearOf(v){
   if(v==null||v==='')return 0;
-  let y=0;
+  let y;
   if(typeof v==='number'||/^\d{9,}$/.test(String(v)))y=new Date(+v*1000).getUTCFullYear();
   else { const m=String(v).match(/\b(19|20)\d{2}\b/); y=m?+m[0]:0; }
   return y>=1900&&y<=2100?y:0;
@@ -1691,7 +1704,8 @@ function badgesHTML(t){
     b.push(`<span class="reason mass" title="${esc('Suspected mass-upload account: '+why)}">${icon('layers')}${esc(why)}</span>`); }
   return b.join('');
 }
-// Price-column pill for free finds: plain free download vs name-your-price.
+// Fill a row's price cell unless something already did (a price can land twice).
+function fillPrice(row,info){ const pc=row&&row.querySelector('.price'); if(pc&&!pc.textContent)setPriceEl(pc,info); }
 // A row's price cell: free / name-your-price as the same compact badge Free Finds uses
 // (the long "name your price" text broke the row layout), paid as the amount.
 function setPriceEl(pc,info){
@@ -1824,9 +1838,9 @@ function tweenHeights(m){
    options. Remembered separately for phone and desktop; phones start collapsed. */
 const FILT_AREAS='#toolbar > *, #chips > *, #filters.show, .fol-ctl, .fol-folders, .djb .djrow';
 const filtKey=()=>PHONE.matches?'filtersHidden_m':'filtersHidden_d';
-function filtersHidden(){ let v=null; try{ v=localStorage.getItem(filtKey()); }catch{} return v==null?PHONE.matches:v==='1'; }
+function filtersHidden(){ let v=null; try{ v=lsGet(filtKey()); }catch{} return v==null?PHONE.matches:v==='1'; }
 function applyFilters(){ document.documentElement.classList.toggle('filters-hidden',filtersHidden()); syncFiltBtn(); }
-function toggleFilters(){ const h=!filtersHidden(); try{ localStorage.setItem(filtKey(),h?'1':'0'); }catch{} applyFilters(); toast(h?'Filters hidden — tap the sliders icon to show them':'Filters shown'); }
+function toggleFilters(){ const h=!filtersHidden(); lsSet(filtKey(),h?'1':'0'); applyFilters(); toast(h?'Filters hidden — tap the sliders icon to show them':'Filters shown'); }
 function syncFiltBtn(){
   const b=$('fltBtn'); if(!b)return;
   const has=!!document.querySelector(FILT_AREAS); b.style.display=has?'':'none'; if(!has)return;
@@ -1843,14 +1857,13 @@ function syncFiltBtn(){
 // "Listened" switch next to Play all on every discovery list: hides (or shows, grayed)
 // tracks you already heard and took no action on — same setting as everywhere else.
 function setHideKept(on){
-  HIDE_KEPT=on; try{localStorage.setItem('hideKept',on?'1':'0');}catch{}
+  HIDE_KEPT=on; lsSet('hideKept',on?'1':'0');
   if(view.type==='myfeed'){ renderMyFeedRows(); syncHeardBtn(); return; }
   (Q.list||[]).forEach(t=>{ if(t._row&&t._row.isConnected)applyHeardMark(t,t._row); });
   refreshHeardNote(); syncHeardBtn();
 }
 function heardMenu(anchor){
-  closeMenu(); const m=el('div','menu'); _menu=m;
-  const hdr=el('div','menuhdr'); hdr.textContent='Hide from feeds & stations'; m.appendChild(hdr);
+  const m=newMenu('Hide from feeds & stations');
   const add=(on,label,sub,fn)=>{ const x=el('button'); x.type='button'; x.innerHTML=`${icon(on?'check':'eye')} <span><b>${label}</b><br><small>${sub}</small></span>`; x.classList.toggle('on',on); x.onclick=e=>{ e.stopPropagation(); closeMenu(); fn(); }; m.appendChild(x); };
   add(HIDE_HEARD,'Listened','Heard, no action taken',()=>{ setHideHeard(!HIDE_HEARD); syncHeardBtn(); toast(HIDE_HEARD?'Listened releases hidden':'Listened releases shown (grayed)'); });
   add(HIDE_KEPT,'Kept','Liked, in a playlist, downloaded, in cart or bought',()=>{ setHideKept(!HIDE_KEPT); toast(HIDE_KEPT?'Kept releases hidden — only new stuff left':'Kept releases shown'); });
@@ -1861,7 +1874,6 @@ function syncHeardBtn(){
   const show=!!view.type&&!KEEP_HEARD.has(view.type)&&!['cart','dig'].includes(view.type)&&!!document.querySelector('#rows .trow');
   b.style.display=show?'':'none'; if(!show)return;
   const hidden=document.querySelectorAll('#rows .trow.gone:not(.playing)').length+(view.type==='myfeed'?(MYFEED._hidden||0):0);
-  const shown=document.querySelectorAll('#rows .trow.played:not(.gone)').length;
   const what=HIDE_HEARD&&HIDE_KEPT?'Hiding listened & kept releases':HIDE_HEARD?'Hiding listened releases':HIDE_KEPT?'Hiding kept releases':'Showing listened & kept releases';
   const on=HIDE_HEARD||HIDE_KEPT, state=what+(hidden?` (${hidden} hidden)`:''), title=state+' — tap to choose what to hide';
   setIfChanged(b,icon(on?'eyeOff':'eye')+(hidden?`<i class="fltn">${hidden}</i>`:''),
@@ -2004,6 +2016,7 @@ function bindInfo(b,title,groupsFn){
 }
 function infoBtn(title,groupsFn,cls){ const b=el('button','iconbtn'+(cls?' '+cls:'')); b.type='button'; return bindInfo(b,title,groupsFn); }
 (function longPressTips(){
+  const LONG_PRESS_MS=450;   // hold this long (moving < 10px) to see an icon's label
   let tm=0, tgt=null, x0=0, y0=0, shownFor=null, eatUntil=0, hideT=0, tip=null;
   const skip=b=>!!b._cartO||b.hasAttribute('data-nolp')||!!b.closest('.menu');
   const hide=()=>{ clearTimeout(hideT); if(tip)tip.classList.remove('on'); };
@@ -2018,7 +2031,7 @@ function infoBtn(title,groupsFn,cls){ const b=el('button','iconbtn'+(cls?' '+cls
   const cancel=()=>{ clearTimeout(tm); tgt=null; };
   document.addEventListener('pointerdown',e=>{ hide(); if(e.pointerType==='mouse')return;
     const b=e.target.closest&&e.target.closest('button'); if(!b||skip(b)||!isIcoOnly(b))return;
-    tgt=b; x0=e.clientX; y0=e.clientY; shownFor=null; clearTimeout(tm); tm=setTimeout(()=>{ if(tgt===b)show(b); },450); },{capture:true,passive:true});
+    tgt=b; x0=e.clientX; y0=e.clientY; shownFor=null; clearTimeout(tm); tm=setTimeout(()=>{ if(tgt===b)show(b); },LONG_PRESS_MS); },{capture:true,passive:true});
   document.addEventListener('pointermove',e=>{ if(tgt&&Math.hypot(e.clientX-x0,e.clientY-y0)>10)cancel(); },{capture:true,passive:true});
   document.addEventListener('pointerup',()=>{ cancel(); if(shownFor){ eatUntil=Date.now()+450; shownFor=null; clearTimeout(hideT); hideT=setTimeout(hide,1600); } },{capture:true,passive:true});
   document.addEventListener('pointercancel',()=>{ cancel(); if(shownFor){ shownFor=null; clearTimeout(hideT); hideT=setTimeout(hide,1600); } },true);
@@ -2119,7 +2132,7 @@ function toggleSidebar(hide,quiet){
   app.classList.toggle('side-hidden',hide);
   const side=$('sidePanel'); if(side){ side.inert=hide; side.setAttribute('aria-hidden',String(hide)); }
   const b=$('sideBtn'); if(b){ b.setAttribute('aria-pressed',String(hide)); b.title=(hide?'Show':'Hide')+' sidebar (B)'; b.setAttribute('aria-label',(hide?'Show':'Hide')+' sidebar'); }
-  try{localStorage.setItem('sideHidden',hide?'1':'0');}catch{}
+  lsSet('sideHidden',hide?'1':'0');
   if(!quiet)setTimeout(()=>{ if(WAVE.on)drawWave(); },400);   // the seek bar width changed
 }
 function updateBack(){ const b=$('backBtn'); if(b) b.style.display=HIST.length?'':'none'; }
@@ -2147,8 +2160,6 @@ async function surprise(){
 /* ---------- Free Finds: free / name-your-price dance music (app/freefinds.py) ----------
    UI state persists per viewer; each load snapshots it into view.cfg so "Load more"
    and queue auto-extension keep paging the SAME pool even if the controls change. */
-const lsGet=k=>{ try{ return localStorage.getItem(k); }catch{ return null; } };
-const lsSet=(k,v)=>{ try{ localStorage.setItem(k,v); }catch{} };
 const FF_SLICES=[['top','Top'],['new','New'],['rand','Random']];
 const FF={packs:null, pack:lsGet('ff_pack')||'dance-all', slice:lsGet('ff_slice')||'top',
   deep:lsGet('ff_deep')==='1', bucket:'curated', surprise:false, last:null};
@@ -2307,7 +2318,7 @@ async function openFreeFinds(keepVisit){
   if(!shown){ Q.list=tracks; renderRows(); }
   if(!tracks.length&&!view.cfg.exhausted){   // nothing yet, but older releases exist: keep digging
     const cfg=view.cfg, more=async()=>{ if(view.cfg!==cfg)return; loadingBox($('rows'),'Going further back in time…');
-      try{ const t=await ffFill(cfg,[],12,c=>view.cfg===cfg?void loadingBox($('rows'),'Going further back in time…'):false); if(view.cfg!==cfg)return;
+      try{ const t=await ffFill(cfg,[],12,()=>view.cfg===cfg?void loadingBox($('rows'),'Going further back in time…'):false); if(view.cfg!==cfg)return;
         Q.list=t; renderRows(); if(!t.length&&!cfg.exhausted)stateBox($('rows'),'Still digging further back in time for releases you haven’t heard…',more,'clock'); }
       catch(e){ if(view.cfg===cfg)errorBox($('rows'),'Couldn’t dig up free music: '+errMsg(e),more); } };
     stateBox($('rows'),'Still digging further back in time for releases you haven’t heard…',more,'clock');
@@ -2456,7 +2467,7 @@ async function doTextSearch(q){
   byKind.b.forEach(r=>frag.push(()=>linkRow(r)));
   // A price can land before its (streamed) row exists: whichever comes second applies it.
   const applyPrice=pr=>{ const info=pr.info, row=pr.row; if(!info||!row)return;
-    const pc=row.querySelector('.price'); if(pc&&!pc.textContent){ setPriceEl(pc,info); }
+    fillPrice(row,info);
     if(filtering){ row.style.display=info.free===true?'':'none'; if(info.free===true)pr.h.style.display=''; } };   // free-only: hide anything not confirmed free
   [[tr,'Tracks','music'],[al,'Albums','disc']].forEach(([L,label,ic])=>{
     if(!L.length)return;
@@ -2632,15 +2643,14 @@ async function loadMore(autoplay){
 /* ---------- For You (collaborative filtering, server-built) ----------
    Seeded by everything (default), only your likes, or one playlist (/api/smartfeed
    seed=all|likes|playlist&playlist=<id>). Each pick may carry a `why`. */
-const FY=(()=>{ try{ return {seed:localStorage.getItem('fy_seed')||'all',pl:localStorage.getItem('fy_pl')||''}; }catch{ return {seed:'all',pl:''}; } })();
+const FY=(()=>{ try{ return {seed:lsGet('fy_seed')||'all',pl:lsGet('fy_pl')||''}; }catch{ return {seed:'all',pl:''}; } })();
 function fySeed(){   // the effective seed: a playlist that no longer exists falls back to all
   if(FY.seed==='playlist'&&!(PLAYLISTS||[]).some(p=>String(p.id)===String(FY.pl)))return {seed:'all'};
   return FY.seed==='likes'?{seed:'likes'}:FY.seed==='playlist'?{seed:'playlist',pl:FY.pl,name:((PLAYLISTS||[]).find(p=>String(p.id)===String(FY.pl))||{}).name||'playlist'}:{seed:'all'};
 }
 function setFySeed(seed,pl){ FY.seed=seed; if(pl!=null)FY.pl=String(pl); lsSet('fy_seed',FY.seed); lsSet('fy_pl',FY.pl||''); }
 function fyPlaylistMenu(anchor){
-  closeMenu(); const m=el('div','menu'); _menu=m;
-  const hdr=el('div','menuhdr'); hdr.textContent='Seed from a playlist'; m.appendChild(hdr);
+  const m=newMenu('Seed from a playlist');
   (PLAYLISTS||[]).forEach(p=>{ const b=el('button'); b.type='button'; const on=FY.seed==='playlist'&&String(FY.pl)===String(p.id);
     b.innerHTML=icon(on?'check':'music')+' '+esc(p.name)+` <small>· ${(p.items||[]).length}</small>`; b.classList.toggle('on',on);
     b.onclick=e=>{ e.stopPropagation(); closeMenu(); setFySeed('playlist',p.id); openForYou(false); }; m.appendChild(b); });
@@ -2656,11 +2666,11 @@ async function openForYou(refresh,autoplay,seedOpt){
   setHero('sparkle','For You',refresh?'Rebuilding from kindred collectors…':seedTxt,null,{kicker:'Recommendations'});
   if(!(ACCOUNT&&ACCOUNT.logged_in)){ Q.list=[]; $('playAll').style.display='none'; stateBox($('rows'),`Sign in to Bandcamp to get recommendations from collectors with your taste.<br>Until then, try a station or <b>Free Finds</b>.`,null,'sparkle'); return; }
   loadingBox($('rows'),'Mining kindred collectors… (the first build takes ~30–45s, then it’s cached)');
-  const NODJ=localStorage.getItem('feed_nodj')!=='0';
-  const FOCUS=localStorage.getItem('feed_focus')||'auto';
+  const NODJ=lsGet('feed_nodj')!=='0';
+  const FOCUS=lsGet('feed_focus')||'auto';
   const fo=freeOnly();
   const qs=new URLSearchParams({nodj:NODJ?'1':'0',free:fo?'1':'0',focus:FOCUS,seed:sd.seed}); if(sd.seed==='playlist')qs.set('playlist',String(sd.pl)); if(refresh)qs.set('refresh','1');
-  const fg=(localStorage.getItem('feed_genres')||'').trim(); if(fg&&fo)qs.set('genres',fg);
+  const fg=(lsGet('feed_genres')||'').trim(); if(fg&&fo)qs.set('genres',fg);
   const bar=()=>{ const tb=$('toolbar'); tb.innerHTML='';
     // seed selector: All · Likes · Playlist ▾
     const seg=el('div','seg fyseed'); seg.setAttribute('role','group'); seg.setAttribute('aria-label','Recommend from');
@@ -2671,8 +2681,8 @@ async function openForYou(refresh,autoplay,seedOpt){
     pb.classList.add('fypl'); pb.setAttribute('aria-haspopup','menu');
     tb.appendChild(seg);
     const mk=(html,on,fn,title)=>{ const b=el('button','tchip'+(on?' on':'')); b.innerHTML=html; if(title)b.title=title; b.onclick=fn; tb.appendChild(b); };
-    mk('Stay in my genre',FOCUS==='auto',()=>{ localStorage.setItem('feed_focus',FOCUS==='auto'?'off':'auto'); openForYou(false); },'Demote picks outside your main genre (e.g. electronic)');
-    mk('Hide DJ mixes & VA',NODJ,()=>{ localStorage.setItem('feed_nodj',NODJ?'0':'1'); openForYou(false); });
+    mk('Stay in my genre',FOCUS==='auto',()=>{ lsSet('feed_focus',FOCUS==='auto'?'off':'auto'); openForYou(false); },'Demote picks outside your main genre (e.g. electronic)');
+    mk('Hide DJ mixes & VA',NODJ,()=>{ lsSet('feed_nodj',NODJ?'0':'1'); openForYou(false); });
     if(fo) mk(icon('sliders')+' Free genres'+(fg?` (${fg.split(',').filter(Boolean).length})`:''),!!fg,e=>openFeedGenreMenu(e.currentTarget),'Genres used to top up free picks');
     $('heroActs').innerHTML=''; heroBtn(icon('repeat')+' Rebuild',()=>openForYou(true)); };
   let d,err; try{ d=await jget('/api/smartfeed?'+qs.toString()); }catch(e){ err=e; }
@@ -2695,13 +2705,12 @@ async function openForYou(refresh,autoplay,seedOpt){
 }
 function openFeedGenreMenu(anchor){
   closeMenu();
-  const cur=(localStorage.getItem('feed_genres')||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
+  const cur=(lsGet('feed_genres')||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
   const sel=new Set(cur);
   // every slug known to the taxonomy (genre slugs + all subgenre slugs)
   const known=new Set();
-  FEED_TAXONOMY.forEach(([gslug,glabel,subs])=>{ known.add(gslug); (subs||[]).forEach(s=>known.add(s)); });
+  FEED_TAXONOMY.forEach(([gslug,,subs])=>{ known.add(gslug); (subs||[]).forEach(s=>known.add(s)); });
   const custom=cur.filter(s=>!known.has(s));
-  const pretty=s=>String(s).split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ');
   const m=el('div','menu'); _menu=m;
   const hdr=el('div'); hdr.style.cssText='padding:6px 12px;color:var(--muted);font-size:11px;border-bottom:1px solid var(--line);margin-bottom:3px'; hdr.textContent='Pick genres & subgenres for your feed'; m.appendChild(hdr);
   const inp=el('input'); inp.type='text'; inp.placeholder='More tags: progressive-house, lo-fi…'; inp.value=custom.join(', '); inp.style.cssText='width:100%;background:transparent;border:1px solid var(--line);color:inherit;border-radius:8px;padding:6px 10px;margin:4px 0'; inp.onclick=ev=>ev.stopPropagation(); m.appendChild(inp);
@@ -2728,7 +2737,7 @@ function openFeedGenreMenu(anchor){
       grp.appendChild(head);
       if(open){
         grp.appendChild(renderRow(gslug,'All '+glabel,true));
-        (subs||[]).forEach(s=>grp.appendChild(renderRow(s,pretty(s),true)));
+        (subs||[]).forEach(s=>grp.appendChild(renderRow(s,prettySlug(s),true)));
       }
       list.appendChild(grp);
     });
@@ -2736,7 +2745,7 @@ function openFeedGenreMenu(anchor){
   renderList();
   m.appendChild(list);
   const ft=el('div'); ft.style.cssText='display:flex;gap:6px;padding:6px 8px;border-top:1px solid var(--line);margin-top:3px';
-  const ap=el('button'); ap.textContent='Apply'; ap.style.cssText='flex:1;color:var(--accent)'; ap.onclick=()=>{ const typed=inp.value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean); const all=[...new Set([...sel,...typed])]; localStorage.setItem('feed_genres',all.join(',')); closeMenu(); openForYou(true); };
+  const ap=el('button'); ap.textContent='Apply'; ap.style.cssText='flex:1;color:var(--accent)'; ap.onclick=()=>{ const typed=inp.value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean); const all=[...new Set([...sel,...typed])]; lsSet('feed_genres',all.join(',')); closeMenu(); openForYou(true); };
   const au=el('button'); au.textContent='Auto'; au.style.cssText='flex:1'; au.onclick=()=>{ localStorage.removeItem('feed_genres'); closeMenu(); openForYou(true); };
   ft.appendChild(ap); ft.appendChild(au); m.appendChild(ft);
   document.body.appendChild(m); placeMenu(m,anchor);
@@ -2744,22 +2753,23 @@ function openFeedGenreMenu(anchor){
 
 /* ---------- listening history ---------- */
 let HISTORY=[];
+const HISTORY_MAX=1500;   // plays kept in History (localStorage)
 const PLAYED_URLS=new Set();   // releases heard this session/recently — mark rows, avoid replay
 // Listened releases are HIDDEN from discovery lists (feeds, stations, search, …) and
 // collected in the Listened section instead. These views always show everything:
 const KEEP_HEARD=new Set(['textsearch','djset','following','artist','history','listened','liked','playlist','collection','wishlist','album','tagged','interrupt']);
-let HIDE_HEARD=(()=>{try{return localStorage.getItem('hideHeard')!=='0';}catch{return true;}})();
+let HIDE_HEARD=lsGet('hideHeard')!=='0';
 const isHeard=t=>!!(t&&t.releaseUrl&&PLAYED_URLS.has(t.releaseUrl));
 /* Kept vs passed: a heard release you acted on (liked, playlisted, downloaded, tagged,
    put in the cart or bought) is KEPT and stays visible everywhere with a "kept" badge;
    a heard release with no action is PASSED: hidden from discovery lists (or tagged
    "heard" when shown) and collected under Listened → Passed. */
-const ACTED=(()=>{ try{ return new Map(JSON.parse(localStorage.getItem('acted')||'[]')); }catch{ return new Map(); } })();   // releaseUrl -> [kinds]
+const ACTED=(()=>{ try{ return new Map(JSON.parse(lsGet('acted')||'[]')); }catch{ return new Map(); } })();   // releaseUrl -> [kinds]
 function markActed(t,kind){
   const u=t&&(t.releaseUrl||t.url); if(!u)return;
   const ks=new Set(ACTED.get(u)||[]); ks.add(kind); ACTED.delete(u); ACTED.set(u,[...ks]);   // re-insert: most recent last
   for(const k of ACTED.keys()){ if(ACTED.size<=5000)break; ACTED.delete(k); }                 // same cap in memory as on disk
-  try{ localStorage.setItem('acted',JSON.stringify([...ACTED])); }catch{}
+  lsSet('acted',JSON.stringify([...ACTED]));
   refreshKeptRows(u);
 }
 function actionsOf(t){
@@ -2794,7 +2804,7 @@ function applyHeardMark(t,row){
 const hidesHeard=type=>HIDE_HEARD&&!KEEP_HEARD.has(type);
 // Optionally hide KEPT releases too (liked, playlisted, downloaded, carted, bought):
 // feeds then show only what you haven't dealt with yet.
-let HIDE_KEPT=(()=>{try{return localStorage.getItem('hideKept')==='1';}catch{return false;}})();
+let HIDE_KEPT=lsGet('hideKept')==='1';
 const hidesKept=type=>HIDE_KEPT&&!KEEP_HEARD.has(type)&&type!=='cart';
 // Mark a rendered row as listened: grayed where listened rows are kept, hidden
 // (once it stops playing) where they aren't. History/Listened rows stay normal.
@@ -2805,7 +2815,7 @@ function markHeardRow(row){
   row.classList.add('played'); row.classList.toggle('gone',hidesHeard(view.type));
 }
 function setHideHeard(on){
-  HIDE_HEARD=on; try{localStorage.setItem('hideHeard',on?'1':'0');}catch{}
+  HIDE_HEARD=on; lsSet('hideHeard',on?'1':'0');
   if(view.type==='myfeed'){ renderMyFeedRows(); return; }
   if(view.type==='listened'){ openListened(); return; }
   if(view.type==='fanfeed'||view.type==='supporters'){ document.querySelectorAll('#rows .trow.played').forEach(r=>r.classList.toggle('gone',hidesHeard(view.type))); refreshHeardNote(); syncHeardBtn(); return; }
@@ -2827,7 +2837,7 @@ function refreshHeardNote(){
   const ol=note.querySelector('[data-a="l"]'); if(ol)ol.onclick=()=>navTo(openListened);
   box.insertBefore(note,box.querySelector('.more'));
 }
-function loadHistory(){ try{HISTORY=JSON.parse(localStorage.getItem('bcHistory')||'[]');}catch{HISTORY=[];}
+function loadHistory(){ try{HISTORY=JSON.parse(lsGet('bcHistory')||'[]');}catch{HISTORY=[];}
   HISTORY.forEach(h=>{ if(h.releaseUrl){ PLAYED_URLS.add(h.releaseUrl); HEARD_TRACKS.add(heardTrackKey(h)); } }); }
 function recordPlay(t){
   if(!t||!t.stream)return;
@@ -2836,8 +2846,8 @@ function recordPlay(t){
   const last=HISTORY[HISTORY.length-1];
   if(last&&last.stream===t.stream&&(Date.now()-last.ts)<60000)return; // ignore quick re-fires of same track
   HISTORY.push({...plTrack(t),ts:Date.now()});
-  if(HISTORY.length>1500)HISTORY=HISTORY.slice(-1500);
-  try{localStorage.setItem('bcHistory',JSON.stringify(HISTORY));}catch{}
+  if(HISTORY.length>HISTORY_MAX)HISTORY=HISTORY.slice(-HISTORY_MAX);
+  lsSet('bcHistory',JSON.stringify(HISTORY));
   syncListenedCnt();
 }
 /* ---------- Listened: every release you've heard, newest first (one row per release) ---------- */
@@ -2847,7 +2857,7 @@ function listenedItems(){
   return out;
 }
 function syncListenedCnt(){ const c=$('listenedCnt'); if(c){ const L=listenedItems(); c.textContent=String(L.filter(h=>!hasAction(h)).length); c.title='Passed (heard, no action)'; } }
-let LISTEN_TAB=(()=>{ try{ return localStorage.getItem('listenTab')||'passed'; }catch{ return 'passed'; } })();
+let LISTEN_TAB=lsGet('listenTab')||'passed';
 function openListened(){
   loadHistory();
   const ALL=listenedItems().map(h=>{ const t=plTrack(h); delete t.tags; t._ts=h.ts; return t; });
@@ -2859,7 +2869,7 @@ function openListened(){
   const tb=$('toolbar'); const seg=el('div','seg');
   [['passed','Passed',passed.length,'Heard, no action taken'],['kept','Kept',kept.length,'Liked, playlisted, downloaded, in cart or bought'],['all','All',ALL.length,'']].forEach(([k,l,n,tip])=>{
     const x=el('button'); x.type='button'; x.innerHTML=`${l} <span class="n">${n}</span>`; if(tip)x.title=tip; x.classList.toggle('on',LISTEN_TAB===k);
-    x.onclick=()=>{ LISTEN_TAB=k; try{localStorage.setItem('listenTab',k);}catch{} openListened(); }; seg.appendChild(x); });
+    x.onclick=()=>{ LISTEN_TAB=k; lsSet('listenTab',k); openListened(); }; seg.appendChild(x); });
   tb.appendChild(seg);
   Q.list=L;
   const box=$('rows'); box.innerHTML=''; $('playAll').style.display=Q.list.length?'':'none';
@@ -2988,22 +2998,21 @@ function renderMyFeedRows(){
   enrichPrices();
 }
 
-/* ---------- Following: artists & labels (Bandcamp follows + in-app follows) ---------- */
 /* ---------- Following: browse the artists & labels you follow and listen fast ----------
-   Left: searchable list of follows. Right: the selected artist's releases, newest
-   first; tracks stream in as you scroll. Every track row has a seek strip — click
-   anywhere on it to jump straight into that point of the track. Skim mode (S)
-   plays a slice of each track and moves on; 1–9 jump to 10–90 %, [ ] change release. */
+   Bandcamp follows + in-app follows. Left: searchable list of follows (phones: one
+   accordion). Right: the selected artist's releases, newest first; their tracks load as
+   you scroll. Skim mode (S) plays a slice of each track and moves on; 1–9 jump to
+   10–90 %, [ ] change release. */
 /* New releases per follow, from My Feed's data (band_id + release date, last ~45 days).
    "Unseen" = released after you last opened that artist in Following. */
 const FOLNEW={map:null};
 // Parsed once and kept in memory: folNewInfo() reads it for every follow on every list render.
 let _folSeen=null;
-const folSeenMap=()=>_folSeen||(_folSeen=(()=>{ try{return JSON.parse(localStorage.getItem('folSeen')||'{}')||{};}catch{return {};} })());
+const folSeenMap=()=>_folSeen||(_folSeen=(()=>{ try{return JSON.parse(lsGet('folSeen')||'{}')||{};}catch{return {};} })());
 function folMarkSeen(f){ if(!f||!f.band_id)return; let m=folSeenMap(); m[String(f.band_id)]=Date.now();
   const ks=Object.keys(m); if(ks.length>2000)m=Object.fromEntries(Object.entries(m).sort((a,b)=>b[1]-a[1]).slice(0,1500));   // keep the most recently opened
   _folSeen=m;
-  try{localStorage.setItem('folSeen',JSON.stringify(m));}catch{} syncFolBadge(); }
+  lsSet('folSeen',JSON.stringify(m)); syncFolBadge(); }
 function folComputeNew(d){
   const m=new Map();
   for(const t of (d&&d.tracks)||[]){ const b=String(t.band_id||''); if(!b||!t.releaseUrl)continue;
@@ -3019,8 +3028,7 @@ function folNewInfo(f){
 // Sidebar: how many follows have releases you haven't looked at yet.
 function syncFolBadge(){
   const b=$('folBadge'); if(!b||!FOLNEW.map)return;
-  const seen=folSeenMap(); let n=0;
-  FOLNEW.map.forEach((e,bid)=>{ const s=(seen[bid]||0)/1000; for(const d of e.rel.values()){ if(d>s){ n++; break; } } });
+  const n=folUnseenCount();
   b.textContent=n; b.style.display=n?'':'none'; b.title=`${n} artist${n!==1?'s':''} / label${n!==1?'s':''} with new releases you haven't opened`;
 }
 // How many follows still show a highlighted "N new" mark.
@@ -3035,7 +3043,7 @@ function folMarkAllSeen(){
   const m=folSeenMap(), before={...m}, now=Date.now(); let n=0;
   FOLNEW.map.forEach((e,bid)=>{ const s=(m[bid]||0)/1000; let hot=false; for(const d of e.rel.values()){ if(d>s){ hot=true; break; } } if(hot){ m[bid]=Math.max(now,e.latest*1000+1000); n++; } });   // pre-orders carry a future date: cover it too
   if(!n)return 0;
-  const save=x=>{ _folSeen=x; try{localStorage.setItem('folSeen',JSON.stringify(x));}catch{} syncFolBadge(); FOL.ui&&FOL.ui.syncCtl&&FOL.ui.syncCtl(); FOL.ui&&FOL.ui.renderList&&FOL.ui.renderList(); };
+  const save=x=>{ _folSeen=x; lsSet('folSeen',JSON.stringify(x)); syncFolBadge(); FOL.ui&&FOL.ui.syncCtl&&FOL.ui.syncCtl(); FOL.ui&&FOL.ui.renderList&&FOL.ui.renderList(); };
   save(m);
   toast(`Cleared ${n} new-release mark${n!==1?'s':''}`,false,{label:'Undo',fn:()=>save(before)});
   return n;
@@ -3046,7 +3054,7 @@ function folNewBadge(f){
   return i.unseen?`<span class="fnewb hot" title="${i.unseen} new release${i.unseen>1?'s':''} since you last looked · latest ${esc(when)}">${i.unseen} new</span>`
                  :`<span class="fnewb" title="${i.n} release${i.n>1?'s':''} in the last weeks · latest ${esc(when)}">${i.n}</span>`;
 }
-const FOL={data:null,q:'',src:'all',sort:(()=>{try{return localStorage.getItem('folSort')||'fresh';}catch{return 'fresh';}})(),onlyNew:false,kind:'all',cfg:null,sel:(()=>{try{return localStorage.getItem('folSel')||'';}catch{return '';}})()};
+const FOL={data:null,q:'',src:'all',sort:lsGet('folSort')||'fresh',onlyNew:false,kind:'all',cfg:null,sel:lsGet('folSel')||''};
 const folKey=f=>String(f.band_id||f.artistUrl||f.artist||'');
 const bigImg=u=>u?u.replace(/_\d+\.jpg$/,'_16.jpg'):'';
 function folAll(){ const d=FOL.data||{}; return [...(d.bands||[]),...(d.local||[])]; }
@@ -3119,7 +3127,7 @@ async function openFollowing(refresh){
   ctl.appendChild(seg);
   const SORTS={fresh:['New releases','New releases first (click: recently followed)'],recent:['Recent','Recently followed first (click: A–Z)'],az:['A–Z','Sorted A–Z (click: new releases first)']};
   const so=el('button','tchip'); const soLbl=()=>{ const [l,t]=SORTS[FOL.sort]||SORTS.fresh; so.innerHTML=icon('sliders')+' '+l; so.title=t; };
-  soLbl(); so.onclick=()=>{ FOL.sort={fresh:'recent',recent:'az',az:'fresh'}[FOL.sort]||'fresh'; try{localStorage.setItem('folSort',FOL.sort);}catch{} soLbl(); renderList(); }; ctl.appendChild(so);
+  soLbl(); so.onclick=()=>{ FOL.sort={fresh:'recent',recent:'az',az:'fresh'}[FOL.sort]||'fresh'; lsSet('folSort',FOL.sort); soLbl(); renderList(); }; ctl.appendChild(so);
   const nw=el('button','tchip'); let nwLbl=()=>{ let c=0; folAll().forEach(f=>{ if(folNewInfo(f))c++; }); nw.innerHTML=`${icon('sparkle')} New <i>${FOLNEW.map?c:'…'}</i>`; nw.classList.toggle('on',FOL.onlyNew); nw.setAttribute('aria-pressed',String(FOL.onlyNew)); nw.title='Only artists & labels with new releases'; };
   nwLbl(); nw.onclick=()=>{ FOL.onlyNew=!FOL.onlyNew; nwLbl(); renderList(); }; ctl.appendChild(nw);
   // "Mark all seen": clears every highlighted "N new" badge (and the sidebar count) at once.
@@ -3161,7 +3169,7 @@ async function openFollowing(refresh){
   }
   /* Phone: one accordion, like Supporters — All + every folder as groups; open a
      group to see its artists & labels; open one of those to get its releases right
-     under it (the same release cards: tracks, waveform, skim, play). */
+     under it (the same release rows: tracks, waveform, skim, play). */
   function renderListPhone(){
     list.innerHTML=''; list.classList.add('fol-acc');
     const groups=[{id:'',name:'All you follow',ic:'star',n:folAll().length},...FOL.folders.map(fd=>({id:fd.id,name:fd.name,ic:'folder',n:(fd.members||[]).length,fd}))];
@@ -3207,7 +3215,7 @@ function folStepArtist(dir,play){
 }
 async function folSelect(f,autoplay,restore){
   const ui=FOL.ui; if(!ui||view.type!=='following')return;
-  const key=folKey(f); FOL.sel=key; try{localStorage.setItem('folSel',key);}catch{}
+  const key=folKey(f); FOL.sel=key; lsSet('folSel',key);
   if(f.band_id){ const prev=(folSeenMap()[String(f.band_id)]||0)/1000; if(!FOL.prevSeen||FOL.prevSeenKey!==key){ FOL.prevSeen=prev; FOL.prevSeenKey=key; }
     if(!restore||folNewInfo(f)){ folMarkSeen(f);
       const it=ui.list.querySelector(`.fol-item[data-k="${CSS.escape(key)}"]`);
@@ -3290,12 +3298,12 @@ function folMoreBtn(cfg){
   cfg.box.appendChild(m);
 }
 // Following releases you've played lose their "New" label (remembered across launches).
-const FOL_PLAYED=(()=>{ try{ return new Set(JSON.parse(localStorage.getItem('folPlayed')||'[]')); }catch{ return new Set(); } })();
+const FOL_PLAYED=(()=>{ try{ return new Set(JSON.parse(lsGet('folPlayed')||'[]')); }catch{ return new Set(); } })();
 const folRelKey=(bandId,itemId)=>itemId?`${bandId||''}:${itemId}`:'';
 function folMarkRelPlayed(t){
   const k=folRelKey(t&&t.band_id,t&&t.item_id); if(!k||FOL_PLAYED.has(k))return;
   FOL_PLAYED.add(k);
-  try{ localStorage.setItem('folPlayed',JSON.stringify([...FOL_PLAYED].slice(-3000))); }catch{}
+  lsSet('folPlayed',JSON.stringify([...FOL_PLAYED].slice(-3000)));
   const cfg=FOL.cfg, sec=cfg&&t._fk!=null&&cfg.els&&cfg.els[t._fk];
   if(sec&&sec.isConnected){ sec.classList.remove('fresh'); sec.querySelectorAll('.fnew').forEach(x=>x.remove()); }
 }
@@ -3333,7 +3341,7 @@ function folFillRel(cfg,k){
   if(old&&old._drop)closeRelDrop(old,true);
   const row=rowEl(t,k); row.classList.add('folrow');
   // the release's price (one cached check per release, once its page URL is known)
-  if(t.releaseUrl){ const put=info=>{ const pc=t._row&&t._row.querySelector('.price'); if(pc&&info&&('free' in info)&&!pc.textContent){ setPriceEl(pc,info); } };
+  if(t.releaseUrl){ const put=info=>{ if(info&&('free' in info))fillPrice(t._row,info); };
     const P=PRICES[t.releaseUrl]; if(P&&'n_tracks' in P)queueMicrotask(()=>put(P)); else priceOf(t.releaseUrl).then(put); }
   const m=row.querySelector(':scope > .ti > .meta');
   const lead=(fresh?'<span class="fnew hot" title="New since you last looked">New</span>':isNew?'<span class="fnew" title="Out in the last 30 days">New</span>':'')
@@ -3368,7 +3376,7 @@ function folFillRel(cfg,k){
   else if(hadDrop&&r.state==='ok')openRelDrop(row,t,false);
   // price chip + any tags / year the tralbum data lacked: one cached release-page check
   if(r.state==='ok'&&t.releaseUrl)priceOf(t.releaseUrl).then(info=>{ if(t._row!==row||!info)return;
-    const pc=row.querySelector('.price'); if(pc&&!pc.textContent&&!t.free_kind){ setPriceEl(pc,info); }
+    if(!t.free_kind)fillPrice(row,info);
     fillTrackCount(t,info.n_tracks); fillRelInfo(t,info); });
 }
 async function folLoadRel(cfg,k){
@@ -3394,7 +3402,7 @@ async function folLoadRel(cfg,k){
     if(d.url&&r.idx.length&&!ALBUM_DONE[d.url]){
       const done={ok:true,_at:Date.now(),title:d.title||it.title,artist:d.artist||cfg.name,item_id:it.item_id,item_type:(it.item_type==='track'?'t':'a'),band_id:cfg.bandId,
         art_id:d.art_id,tags:d.tags||[],year,tracks:r.idx.map(i=>{ const x=cfg.list[i]; return {num:x.track_num,title:x.title,duration:x.duration,stream:x.stream,track_id:x.track_id}; })};
-      ALBUM_DONE[d.url]=done; ALBUM_TRACKS[d.url]=Promise.resolve(done); capObj(ALBUM_DONE,150); capObj(ALBUM_TRACKS,150);
+      ALBUM_DONE[d.url]=done; ALBUM_TRACKS[d.url]=Promise.resolve(done); capObj(ALBUM_DONE,ALBUM_CACHE_CAP); capObj(ALBUM_TRACKS,ALBUM_CACHE_CAP);
     }
     r.secs=secs; r.state=r.idx.length?'ok':'empty';
     if(cfg===FOL.cfg&&view.type==='following')folFillRel(cfg,k);
@@ -3438,7 +3446,7 @@ async function folStep(dir,byRelease){
   if(byRelease&&dir<0&&j>0&&audio.currentTime>3){ _go(r.idx[0]); return true; }   // [ restarts the release first
   for(let k2=k+dir;k2>=0&&k2<cfg.discog.length;k2+=dir){
     const r2=cfg.rel[k2];
-    if(r2.state!=='ok'&&r2.state!=='empty'){ if(k2>=cfg.shown&&cfg===FOL.cfg&&view.type==='following'){ /* off-screen: still fine to load */ } await folLoadRel(cfg,k2); }
+    if(r2.state!=='ok'&&r2.state!=='empty')await folLoadRel(cfg,k2);   // off-screen releases load too
     if(curTrack()!==t)return true;   // user moved on while we were loading
     if(r2.idx.length){ _go(dir>0||byRelease?r2.idx[0]:r2.idx[r2.idx.length-1]); return true; }
   }
@@ -3459,14 +3467,14 @@ function folHideRelease(u){
 }
 
 /* ---------- Following folders: your own groups of artists & labels ---------- */
-FOL.folders=[]; FOL.folder=(()=>{try{return localStorage.getItem('folFolder')||'';}catch{return '';}})();
+FOL.folders=[]; FOL.folder=lsGet('folFolder')||'';
 const curFolder=()=>FOL.folders.find(x=>x.id===FOL.folder)||null;
 async function loadFolders(){ try{ const d=await jget('/api/folders'); FOL.folders=(d&&d.folders)||[]; }catch{ FOL.folders=FOL.folders||[]; } if(FOL.folder&&!curFolder())FOL.folder=''; }
 async function folderCall(body){
   const d=await jpost('/api/folders',body); if(!d||d.ok===false)throw new Error((d&&d.error)||'not saved');
   FOL.folders=d.folders||FOL.folders; if(FOL.folder&&!curFolder())setFolder('',true); return d;
 }
-function setFolder(id,quiet){ FOL.folder=id||''; try{localStorage.setItem('folFolder',FOL.folder);}catch{} if(!quiet&&view.type==='following'&&FOL.ui){ FOL.ui.renderFolders(); FOL.ui.renderList(); } }
+function setFolder(id,quiet){ FOL.folder=id||''; lsSet('folFolder',FOL.folder); if(!quiet&&view.type==='following'&&FOL.ui){ FOL.ui.renderFolders(); FOL.ui.renderList(); } }
 // Folder members, shown with the live follow data when you follow them (else as stored).
 function folderMembers(fd){
   const by=new Map(folAll().map(f=>[String(f.band_id||''),f]));
@@ -3510,7 +3518,7 @@ function folDropTarget(chipEl,fd){
 const folMember=f=>({band_id:f.band_id,artist:f.artist,artistUrl:f.artistUrl||'',image:f.image||null});
 // Menu: put one artist/label in (or out of) folders.
 function folderMenu(anchor,f){
-  closeMenu(); const m=el('div','menu'); _menu=m;
+  const m=newMenu();
   if(!f.band_id){ m.innerHTML='<div style="padding:8px 12px;color:var(--c-text-2);font-size:12px">No Bandcamp id for this one.</div>'; }
   FOL.folders.forEach(fd=>{ const inIt=(fd.members||[]).some(x=>String(x.band_id)===String(f.band_id));
     const b=el('button'); b.innerHTML=`${icon(inIt?'check':'folder')} ${esc(fd.name)} <span style="margin-left:auto;color:var(--c-text-3)">${(fd.members||[]).length}</span>`;
@@ -3521,7 +3529,7 @@ function folderMenu(anchor,f){
   document.body.appendChild(m); placeMenu(m,anchor); const first=m.querySelector('button'); if(first)first.focus();
 }
 function folderActionsMenu(anchor,fd){
-  closeMenu(); const m=el('div','menu'); _menu=m;
+  const m=newMenu();
   const add=(ic,label,fn,danger)=>{ const b=el('button'); b.innerHTML=icon(ic)+' '+label; if(danger)b.style.color='var(--c-danger)'; b.onclick=()=>{ closeMenu(); fn(); }; m.appendChild(b); };
   add('plus','Add artists & labels in bulk…',()=>openBulkAdd(fd.id));
   add('pencil','Rename…',async()=>{ const n=await askText({title:'Rename folder',icon:'folder',ok:'Rename',value:fd.name,validate:v=>folderNameTaken(v,fd.id)}); if(!n||n===fd.name)return; try{ await folderCall({action:'rename',id:fd.id,name:n.trim()}); FOL.ui&&FOL.ui.renderFolders(); }catch(e){ failToast('Couldn’t rename',e); } });
@@ -3664,8 +3672,7 @@ async function folderPick(anchor,f,o){
     nb.onclick=e=>{ e.stopPropagation(); FOL.folders.forEach(fd=>staged.set(fd.id,false)); draw(); };
     list.appendChild(nb);
     FOL.folders.forEach(fd=>{ const on=want(fd);
-      const b=el('button','cp-cart '+(on?'on':'off')+(fd.id===fresh?' fresh':'')); b.type='button'; b.setAttribute('role','menuitemcheckbox'); b.setAttribute('aria-checked',String(on));
-      b.innerHTML=`<span class="cp-box">${on?icon('check',2.5):''}</span><span class="cp-name">${icon('folder')}${esc(fd.name)}</span><span class="cp-meta">${(fd.members||[]).length}</span>`;
+      const b=pickerCheck(on?'on':'off',icon('folder')+esc(fd.name),(fd.members||[]).length,fd.id===fresh?' fresh':'');
       b.onclick=e=>{ e.stopPropagation(); staged.set(fd.id,!on); draw(); };
       list.appendChild(b); });
     if(!FOL.folders.length){ const e=el('div','fp-empty'); e.textContent='No folders yet — name one below.'; list.appendChild(e); }
@@ -3676,11 +3683,7 @@ async function folderPick(anchor,f,o){
     const done=el('button','cp-done'); done.type='button'; done.textContent=changed?'Done':(o.fresh?'Skip':'Close'); done.onclick=e=>{ e.stopPropagation(); apply(); }; foot.appendChild(done);
   }
   draw();
-  document.body.appendChild(m);
-  m.style.maxHeight='min(480px,84vh)'; m.style.overflow='auto';
-  { const r=anchor&&anchor.isConnected&&anchor.offsetParent?anchor.getBoundingClientRect():null, h=m.offsetHeight, W=window.innerWidth, H=window.innerHeight;
-    const top=!r?(H-h)/2:r.bottom+8+h<=H-8?r.bottom+8:Math.max(8,r.top-h-8);   // header buttons: below the button, else above
-    m.style.top=Math.max(8,top)+'px'; m.style.left=Math.max(8,Math.min(r?r.right-m.offsetWidth:(W-m.offsetWidth)/2,W-m.offsetWidth-8))+'px'; }
+  document.body.appendChild(m); placePicker(m,anchor,true);
   if(!PHONE.matches){ const x=m.querySelector('.cp-cart:not(.cp-none)')||m.querySelector('.cp-cart'); if(x)x.focus(); }
   return m;
 }
@@ -3715,7 +3718,7 @@ function bulkModal(){
   return m;
 }
 function openBulkAdd(folderId){
-  const m=bulkModal();
+  bulkModal();
   const sel=$('bulkFolder'); sel.innerHTML='';
   const o0=document.createElement('option'); o0.value=''; o0.textContent='No folder — just follow'; sel.appendChild(o0);
   FOL.folders.forEach(fd=>{ const o=document.createElement('option'); o.value=fd.id; o.textContent=`${fd.name} (${(fd.members||[]).length})`; sel.appendChild(o); });
@@ -3740,7 +3743,7 @@ function bulkRender(){
   const list=$('bulkList'); list.innerHTML='';
   const followed=new Set(folAll().map(f=>String(f.band_id||'')));
   const CONF={exact:['ok','Exact match'],close:['ok','Close match'],ambiguous:['warn','Several pages have this name — check it'],weak:['warn','Not sure — check it'],none:['bad','Not found'],error:['bad','Search failed']};
-  BULK.rows.forEach((r,i)=>{
+  BULK.rows.forEach(r=>{
     const row=el('div','bulkrow'+(r.pick?'':' off')); const [cls,tip]=CONF[r.confidence]||CONF.none;
     const p=r.pick; if(p)r.followed=followed.has(String(p.band_id));
     row.innerHTML=`<span class="bconf ${cls}" title="${esc(tip)}"></span>
@@ -3795,12 +3798,11 @@ async function bulkApply(){
    seeks on release). touch-action:pan-y keeps vertical list scrolling working. */
 const RW={row:null,cv:null,peaks:null,stream:'',drag:null,last:0};   // row strip + shared peaks
 const MW={cv:null,drag:null};                                          // mini-player strip (phone)
-const rwKey=u=>streamKey(u);   // stream URLs carry per-request (expiring) tokens: key by track id
 // Peaks of the track that is ACTUALLY playing, shared by the row and mini strips.
 // Same track again (e.g. its stale URL was just refreshed): retry unless loaded,
 // loading, or backing off after a failure — a failure is never final.
 function ensureCurPeaks(){
-  const t=curTrack(); const k=t&&t.stream?rwKey(t.stream):'';
+  const t=curTrack(); const k=t&&t.stream?streamKey(t.stream):'';   // keyed by track id: stream URLs carry expiring tokens
   if(RW.stream===k&&(!k||RW.peaks||RW.busy||waveBackoff(t.stream)))return;
   RW.stream=k; RW.peaks=k?cachedPeaks(t.stream):null;   // new track: never show the previous shape
   if(k&&!RW.peaks){ RW.busy=true; wavePeaks(t.stream,t).then(p=>{ if(RW.stream===k){ RW.peaks=p; drawAllWaves(); } }).catch(()=>{}).finally(()=>{ if(RW.stream===k)RW.busy=false; }); }
@@ -3904,9 +3906,7 @@ try{ PHONE.addEventListener('change',syncMiniVisible); }catch{}
 // "This track" / "Whole release" download choice (mini player, full player, desktop bar).
 function dlChoiceMenu(anchor,t){
   if(!t){ toast('Nothing playing'); return; }
-  closeMenu(); const m=el('div','menu'); _menu=m;
-  const hdr=el('div','menuhdr'); hdr.textContent='Download'; m.appendChild(hdr);
-  const add=(ic,label,fn)=>{ const x=el('button'); x.type='button'; x.innerHTML=icon(ic)+' '+label; x.onclick=e=>{ e.stopPropagation(); closeMenu(); fn(); }; m.appendChild(x); };
+  const m=newMenu('Download'), add=(ic,label,fn)=>menuItem(m,ic,label,fn);
   add('download','This track — '+esc(t.title||'track'),()=>downloadTrack(t));
   add('disc','Whole release — '+esc(t.album||(t.rel&&t.rel.title)||'release'),()=>download({...t,_full:true}));
   document.body.appendChild(m); placeMenu(m,anchor);
@@ -3915,48 +3915,21 @@ function downloadTrack(t){ download({...t,_one:true}); }
 
 try{ new ResizeObserver(()=>drawRowWave()).observe(document.querySelector('.content')||document.body); }catch{}
 
-/* ---------- row seek strip: click anywhere on a track to jump into it ---------- */
-let PENDING_SEEK=null;
-function rowSeek(t,i){
-  const s=el('div','rseek'); s.title='Click to jump into this track';
-  s.innerHTML='<i class="rb"></i><i class="rp"></i><span class="rtip"></span>';
-  const tip=s.querySelector('.rtip');
-  const frac=e=>{ const r=s.getBoundingClientRect(); return Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)); };
-  s.onmousemove=e=>{ const f=frac(e), d=(curTrack()===t&&isFinite(audio.duration))?audio.duration:(t.duration||0); tip.style.left=(f*100)+'%'; tip.textContent=d?fmtTime(f*d):Math.round(f*100)+'%'; };
-  s.onclick=e=>{ e.stopPropagation(); seekInto(t,i,frac(e)); };
-  return s;
-}
-function seekInto(t,i,f){
-  if(curTrack()===t&&isFinite(audio.duration)&&audio.duration){ audio.currentTime=f*audio.duration; SKIM.from=audio.currentTime; if(audio.paused)audio.play().catch(()=>{}); return; }
-  PENDING_SEEK={t,f};
-  if(Q.list[i]===t)play(i); else { const j=PQ.list.indexOf(t); if(j>=0)_go(j); }
-}
-function updateRowSeek(){
-  const t=curTrack(), row=t&&t._row; if(!row||!row.isConnected)return;
-  const s=row.querySelector('.rseek'); if(!s)return;
-  const d=audio.duration; const p=d?audio.currentTime/d*100:0;
-  s.querySelector('.rp').style.width=p+'%';
-  const R=bufRanges(), c=audio.currentTime/(d||1), cur=R.find(([a,b])=>c>=a-.01&&c<=b);
-  s.querySelector('.rb').style.cssText=cur?`left:${cur[0]*100}%;width:${(cur[1]-cur[0])*100}%`:'width:0';
-}
-
 /* ---------- skim mode: play a slice of each track, then move on ---------- */
-const SKIM=(()=>{ let o={}; try{o=JSON.parse(localStorage.getItem('skim')||'{}');}catch{} return {on:!!o.on,len:o.len||30,at:.3,from:0}; })();
-function saveSkim(){ try{localStorage.setItem('skim',JSON.stringify({on:SKIM.on,len:SKIM.len}));}catch{} syncSkimUI(); }
+const SKIM=(()=>{ let o={}; try{o=JSON.parse(lsGet('skim')||'{}');}catch{} return {on:!!o.on,len:o.len||30,at:.3,from:0}; })();
+function saveSkim(){ lsSet('skim',JSON.stringify({on:SKIM.on,len:SKIM.len})); syncSkimUI(); }
 function toggleSkim(on){ SKIM.on=on==null?!SKIM.on:on; SKIM.from=audio.currentTime||0; saveSkim(); toast(SKIM.on?`Skim on — ${SKIM.len}s of each track, starting ${Math.round(SKIM.at*100)}% in`:'Skim off'); }
 function syncSkimUI(){
   document.querySelectorAll('.skimbtn').forEach(b=>{ b.classList.toggle('on',SKIM.on); b.setAttribute('aria-pressed',String(SKIM.on)); });
   const bd=$('skimBadge'); if(bd){ bd.textContent=SKIM.on?`Skim ${SKIM.len}s`:''; bd.classList.toggle('show',SKIM.on); }
 }
 audio.addEventListener('loadedmetadata',()=>{
-  const p=PENDING_SEEK; const d=audio.duration;
-  if(p&&curTrack()===p.t){ PENDING_SEEK=null; if(isFinite(d))audio.currentTime=p.f*d; }
-  else if(SKIM.on&&isFinite(d)&&d>SKIM.len*1.6){ audio.currentTime=d*SKIM.at; }
+  const d=audio.duration;
+  if(SKIM.on&&isFinite(d)&&d>SKIM.len*1.6)audio.currentTime=d*SKIM.at;
   SKIM.from=audio.currentTime||0;
 });
 audio.addEventListener('seeked',()=>{ SKIM.from=audio.currentTime; });
 audio.addEventListener('timeupdate',()=>{
-  if(!LIFE.hidden)updateRowSeek();
   if(SKIM.on&&!audio.paused&&audio.currentTime-SKIM.from>=SKIM.len){ SKIM.from=Infinity; next(); }
 });
 
@@ -4050,14 +4023,14 @@ function favFanBtn(b,f,big){
     b.setAttribute('aria-label',b.title); b.innerHTML=icon('star')+(big?` ${on?'Favourite':'Add to favourites'}`:''); };
   b.onclick=async e=>{ e.stopPropagation(); const on=isFavFan(f);
     try{ const d=await jpost('/api/fav_fans',on?{action:'remove',fan_id:f.fan_id}:{action:'add',fan:{fan_id:f.fan_id,name:f.name,username:f.username,url:f.url,image:f.image}});
-      if(!on&&!fanSeen()){ try{ localStorage.setItem('fanFeedSeen',String(Math.floor(Date.now()/1000))); }catch{} }   // baseline: from now on, new buys are flagged
+      if(!on&&!fanSeen()){ lsSet('fanFeedSeen',String(Math.floor(Date.now()/1000))); }   // baseline: from now on, new buys are flagged
       FAVFANS=d.fans||FAVFANS; document.querySelectorAll('.favfan').forEach(x=>x.dispatchEvent(new Event('bcd-fav'))); draw(); syncFanFeedNav();
       toast(on?`Removed ${f.name||f.username} from favourites`:`${f.name||f.username} is a favourite — their new buys show in Fan Feed`,false,on?null:{label:'Open',fn:()=>navTo(()=>openFanFeed(true))});
       FANFEED.data=null; }catch(err){ failToast('Couldn’t update favourites',err); } };
   b.addEventListener('bcd-fav',draw); b.classList.add('favfan'); draw();
 }
 const FANFEED={data:null,act:'all',fan:null,newCount:0,notified:0};
-const fanSeen=()=>{ try{ return +localStorage.getItem('fanFeedSeen')||0; }catch{ return 0; } };
+const fanSeen=()=>{ try{ return +lsGet('fanFeedSeen')||0; }catch{ return 0; } };
 function syncFanFeedNav(){
   const b=$('fanFeedBadge'); if(!b)return;
   const n=FANFEED.newCount; b.textContent=n>99?'99+':String(n); b.style.display=n?'':'none'; b.title=n?`${n} new from your favourite fans`:'';
@@ -4124,7 +4097,7 @@ async function openFanFeed(refresh){
   };
   render();
   // opening the feed marks everything up to now as seen (the "new" marks stay until you leave)
-  try{ localStorage.setItem('fanFeedSeen',String(Math.floor(Date.now()/1000))); }catch{}
+  lsSet('fanFeedSeen',String(Math.floor(Date.now()/1000)));
   FANFEED.newCount=0; FANFEED.notified=0; syncFanFeedNav();
 }
 
@@ -4143,7 +4116,7 @@ async function toggleFanCrate(f,fr,kind,keep){
   const seg=el('div','seg'); [['collection','Collection'],['wishlist','Wishlist']].forEach(([k,l])=>{ const b=el('button'); b.type='button'; b.textContent=l; b.classList.toggle('on',k===kind); b.onclick=e=>{ e.stopPropagation(); if(k!==kind)toggleFanCrate(f,fr,k,true); }; seg.appendChild(b); });
   bar.appendChild(seg);
   const mk=(html,tip,fn,lbl)=>{ const b=el('button','btn'+(lbl?' ico':'')); b.type='button'; b.innerHTML=html; b.title=tip; if(lbl){ b.setAttribute('aria-label',lbl); b.dataset.tip=lbl; } b.onclick=e=>{ e.stopPropagation(); fn(); }; bar.appendChild(b); return b; };
-  const playBtn=mk(icon('play'),'Play this crate from the top',()=>{ if(Q.list.length)play(Q.list.findIndex(t=>!isPassed(t))>=0?Q.list.findIndex(t=>!isPassed(t)):0);  },'Play crate');
+  const playBtn=mk(icon('play'),'Play this crate from the top',()=>{ if(!Q.list.length)return; const k=Q.list.findIndex(t=>!isPassed(t)); play(k>=0?k:0); },'Play crate');
   mk(icon('users'),'Open this fan’s crate as its own page',()=>navTo(()=>openFan(f,kind)),'Open crate');
   if(f.url)mk(icon('external'),'Their Bandcamp profile',()=>openExt(f.url),'Bandcamp profile');
   bar.appendChild(infoBtn('Crate actions',()=>[['',bar.querySelectorAll('button')]]));
@@ -4270,16 +4243,15 @@ const DJ_GENRES=['organic-house','afro-house','deep-house','melodic-house','melo
 const DJ_LEN={club:[240,720,'Club cuts 4–12 min'],ext:[360,1200,'Extended 6+ min'],any:[90,1800,'Any length']};
 const DJ_SLICES=[['new','New releases'],['top','Best-selling'],['mix','Both']];
 const DJ={cfg:Object.assign({mins:60,genres:['organic-house'],slice:'new',len:'club',skipHeard:true,oneArtist:true},
-  (()=>{ try{ return JSON.parse(localStorage.getItem('djset')||'{}'); }catch{ return {}; } })()),
+  (()=>{ try{ return JSON.parse(lsGet('djset')||'{}'); }catch{ return {}; } })()),
   set:null, pool:{}, cur:{}, key:'', busy:false};
-function djSave(){ try{ localStorage.setItem('djset',JSON.stringify(DJ.cfg)); }catch{} }
+function djSave(){ lsSet('djset',JSON.stringify(DJ.cfg)); }
 const djClock=s=>{ s=Math.round(s||0); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return h?`${h}:${String(m).padStart(2,'0')}:${String(x).padStart(2,'0')}`:`${m}:${String(x).padStart(2,'0')}`; };
-const djPretty=g=>String(g).split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ');
 const djSum=L=>L.reduce((a,t)=>a+(+t.duration||0),0);
 function djOk(t){
   const [lo,hi]=DJ_LEN[DJ.cfg.len]||DJ_LEN.club, d=+t.duration||0;
   if(!t.stream||d<lo||d>hi)return false;
-  if(DJ.cfg.skipHeard&&(isHeard(t)||(t.releaseUrl&&PLAYED_URLS.has(t.releaseUrl))))return false;
+  if(DJ.cfg.skipHeard&&isHeard(t))return false;
   return true;
 }
 // Fetch (more of) one genre's pool. Returns how many usable tracks it added.
@@ -4354,7 +4326,7 @@ function djDrop(url){
 async function djSaveSet(){
   if(!Q.list.length)return;
   const c=DJ.cfg, d=new Date().toLocaleDateString(undefined,{month:'short',day:'numeric'});
-  const name=await askText({title:'Save set as playlist',icon:'headphones',ok:'Save',value:`Set · ${c.genres.map(djPretty).join(' + ')} · ${c.mins} min · ${d}`});
+  const name=await askText({title:'Save set as playlist',icon:'headphones',ok:'Save',value:`Set · ${c.genres.map(prettySlug).join(' + ')} · ${c.mins} min · ${d}`});
   if(!name||!name.trim())return;
   try{
     let r=await jpost('/api/playlists',{action:'create',name:name.trim()}); const id=r.id;
@@ -4368,9 +4340,7 @@ async function djDownload(){
   if(!(await askConfirm({title:`Download all ${rels.length} tracks?`,icon:'download',ok:'Download',body:'Free and name-your-price tracks download in your chosen format. Paid ones are saved as [LQ] 128 kbps previews so you can test the set before buying.'})))return;
   const allPaid=Q.list.every(t=>{ const P=PRICES[t.releaseUrl]||t.price_info; return P&&P.free===false&&+P.price>0; });
   if(!allPaid&&!(await ensureDlSetup()))return;
-  try{ const d=await jpost('/api/dl/enqueue',{releases:rels}); DLJOBS=d.jobs||DLJOBS; DLJOBS.forEach(j=>{ if(!(j.id in DL_SEEN))DL_SEEN[j.id]='new'; });
-    toggleDlPanel(true); pollDl(true); toast(`Queued ${rels.length} downloads`); }
-  catch(e){ failToast('Couldn’t queue the downloads',e); }
+  await queueDownloads(rels);
 }
 function openSets(){
   view.type='djset'; view.cfg=null; view.reopen=()=>openSets();
@@ -4388,7 +4358,7 @@ function djRender(loading){
   const mins=[30,45,60,90,120,180];
   b.innerHTML=`<div class="djrow"><span class="djlbl">Set length</span><div class="tchips">${mins.map(m=>`<button class="tchip${+c.mins===m?' on':''}" data-min="${m}">${m>=60&&m%60===0?(m/60)+' h':m+' min'}</button>`).join('')}
       <label class="djcustom${mins.includes(+c.mins)?'':' on'}"><input type="number" min="5" max="600" step="5" value="${esc(String(c.mins))}" aria-label="Set length in minutes"> min</label></div></div>
-    <div class="djrow"><span class="djlbl">Genres</span><div class="tchips djg">${[...new Set([...c.genres,...DJ_GENRES])].map(g=>`<button class="tchip${c.genres.includes(g)?' on':''}" data-g="${esc(g)}">${esc(djPretty(g))}</button>`).join('')}
+    <div class="djrow"><span class="djlbl">Genres</span><div class="tchips djg">${[...new Set([...c.genres,...DJ_GENRES])].map(g=>`<button class="tchip${c.genres.includes(g)?' on':''}" data-g="${esc(g)}">${esc(prettySlug(g))}</button>`).join('')}
       <input class="djtag" placeholder="+ any Bandcamp tag" aria-label="Add a genre tag"></div></div>
     <div class="djrow"><span class="djlbl">Pick from</span><div class="tchips">${DJ_SLICES.map(([k,l])=>`<button class="tchip${c.slice===k?' on':''}" data-sl="${k}">${l}</button>`).join('')}</div></div>
     <div class="djrow"><span class="djlbl">Tracks</span><div class="tchips">${Object.entries(DJ_LEN).map(([k,v])=>`<button class="tchip${c.len===k?' on':''}" data-len="${k}">${v[2]}</button>`).join('')}
@@ -4574,9 +4544,9 @@ function redrawMeta(t){
 }
 function rowEl(t,i){
   const row=el('div','trow');t._row=row; row._t=t;
-  const _a=anchorTrack(); if(_a&&(_a===t||(t.stream&&_a.stream&&streamKey(t.stream)===streamKey(_a.stream)))){ row.classList.add('playing'); queueMicrotask(syncAlbumDrop); }
-  queueMicrotask(()=>applyHeardMark(t,row));
-  queueMicrotask(()=>fitTitle(row.querySelector('.tt')));   // heard: kept (badge) or passed (hidden / grayed + 'heard')
+  const _a=anchorTrack(); if(_a&&sameStream(_a,t)){ row.classList.add('playing'); queueMicrotask(syncAlbumDrop); }
+  queueMicrotask(()=>applyHeardMark(t,row));   // heard: kept (badge) or passed (hidden / grayed + 'heard')
+  queueMicrotask(()=>fitTitle(row.querySelector('.tt')));
   const liked=isLiked(t);
   const album=(t.album&&t.album!==t.title)?` <span class="alb">· ${esc(t.album)}</span>`:'';
   const ntr=`<span class="ntr" title="Tracks on this release">${t.n_tracks?'· '+esc(ntrLabel(t.n_tracks))+(t.rel_secs?' · '+fmtTime(t.rel_secs):''):''}</span>`;
@@ -4639,18 +4609,18 @@ function rowEl(t,i){
   // price chip: known now (discover / feed carry it), else filled lazily by enrichPrices
   const pc=row.querySelector('.price');
   let pinfo=PRICES[t.releaseUrl]||t.price_info;
-  if(pinfo&&t.releaseUrl&&PRICES[t.releaseUrl]!==pinfo){ PRICES[t.releaseUrl]=pinfo; capObj(PRICES,4000); }
+  if(pinfo&&t.releaseUrl&&PRICES[t.releaseUrl]!==pinfo){ PRICES[t.releaseUrl]=pinfo; capObj(PRICES,PRICES_CAP); }
   if(pc&&t.free_kind){ pc.innerHTML=freeKindHTML(t.free_kind); }
   else if(pc&&pinfo){ setPriceEl(pc,pinfo); }
   return row;
 }
-// Hide a release everywhere (and teach the recommender) — shared by rows + player.
 // After a "Not for me": if what's playing is the disliked track / release / artist,
 // move straight on to the next track (from anywhere: row, player, notification, swipe).
 function skipIfDisliked(t,u){
   const c=curTrack(); if(!c||!audio.src)return;
   if(c===t||c.releaseUrl===u||(!EXCL_OWN_Q.has(PQ.type)&&isExcludedT(c)))next();
 }
+// Hide a release everywhere (and teach the recommender) — shared by rows + player.
 async function dislikeTrack(t){
   const u=t&&t.releaseUrl; if(!u){toast('Nothing to hide');return false;}
   // "Not for me" = this ARTIST, everywhere from now on (feeds, Free Finds, stations,
@@ -4721,7 +4691,7 @@ async function enrichPrices(){
   await mapLimit([...byUrl.keys()],4,async url=>{
     const info=await priceOf(url);
     byUrl.get(url).forEach(t=>{ fillTrackCount(t,info.n_tracks); fillRelInfo(t,info);
-      const pc=t._row&&t._row.querySelector('.price'); if(pc&&!pc.textContent){ setPriceEl(pc,info); } });
+      fillPrice(t._row,info); });
   });
 }
 const PRICE_INFLIGHT=new Map();
@@ -4730,7 +4700,7 @@ function priceOf(url){
   if(PRICES[url]&&'n_tracks' in PRICES[url])return Promise.resolve(PRICES[url]);
   let p=PRICE_INFLIGHT.get(url);
   if(!p){ p=jget('/api/free_check?url='+encodeURIComponent(url)).catch(()=>null)
-            .then(s=>{ const info=(s&&s.ok)?{free:s.free,nyp:s.nyp,price:s.price,currency:s.currency,n_tracks:s.n_tracks,tags:s.tags,year:s.year}:{}; PRICES[url]=info; capObj(PRICES,4000); return info; })
+            .then(s=>{ const info=(s&&s.ok)?{free:s.free,nyp:s.nyp,price:s.price,currency:s.currency,n_tracks:s.n_tracks,tags:s.tags,year:s.year}:{}; PRICES[url]=info; capObj(PRICES,PRICES_CAP); return info; })
             .finally(()=>PRICE_INFLIGHT.delete(url));
           PRICE_INFLIGHT.set(url,p); }
   return p;
@@ -4881,7 +4851,7 @@ async function toggleLike(t,btn,scope,opts){
   }
   return setLike(t,btn,scope);
 }
-const likePrefs=()=>{ try{ const p=JSON.parse(localStorage.getItem('likePrefs')||'{}'); return {mode:['wish','pl','both'].includes(p.mode)?p.mode:'wish',pls:Array.isArray(p.pls)?p.pls:[]}; }catch{ return {mode:'wish',pls:[]}; } };
+const likePrefs=()=>{ try{ const p=JSON.parse(lsGet('likePrefs')||'{}'); return {mode:['wish','pl','both'].includes(p.mode)?p.mode:'wish',pls:Array.isArray(p.pls)?p.pls:[]}; }catch{ return {mode:'wish',pls:[]}; } };
 function likeApply(t,btn,mode,pls,newName){
   const ids=(pls||[]).filter(id=>PLAYLISTS.some(p=>String(p.id)===String(id)));
   if(mode!=='wish'&&!ids.length&&!newName)mode='wish';   // nothing to add to: just like it
@@ -4926,7 +4896,7 @@ function likeChooser(anchor,t){
   const foot=el('div','cp-foot'); m.appendChild(foot);
   const done=()=>{ const nn=mode==='wish'?'':inp.value.trim(), pls=[...picked];
     if(mode!=='wish'&&!pls.length&&!nn){ inp.focus(); toast('Pick a playlist (or type a new one)',true); return; }
-    try{ localStorage.setItem('likePrefs',JSON.stringify({mode,pls})); }catch{}
+    lsSet('likePrefs',JSON.stringify({mode,pls}));
     closeMenu(); likeApply(t,anchor,mode,pls,nn); };
   inp.onkeydown=e=>{ e.stopPropagation(); if(e.key==='Enter'){ e.preventDefault(); done(); } else if(e.key==='Escape')closeMenu(); };
   function draw(){
@@ -4934,8 +4904,7 @@ function likeChooser(anchor,t){
     const pl=mode!=='wish'; list.style.display=nw.style.display=pl?'':'none';
     list.innerHTML='';
     if(pl)PLAYLISTS.forEach(p=>{ const id=String(p.id), on=picked.has(id);
-      const b=el('button','cp-cart '+(on?'on':'off')); b.type='button'; b.setAttribute('role','menuitemcheckbox'); b.setAttribute('aria-checked',String(on));
-      b.innerHTML=`<span class="cp-box">${on?icon('check',2.5):''}</span><span class="cp-name">${esc(p.name)}</span><span class="cp-meta">${(p.items||[]).length}</span>`;
+      const b=pickerCheck(on?'on':'off',esc(p.name),(p.items||[]).length);
       b.onclick=e=>{ e.stopPropagation(); if(on)picked.delete(id); else picked.add(id); draw(); };
       list.appendChild(b); });
     foot.innerHTML='';
@@ -4943,11 +4912,7 @@ function likeChooser(anchor,t){
     const ok=el('button','cp-done'); ok.type='button'; ok.textContent='Done'; ok.onclick=e=>{ e.stopPropagation(); done(); }; foot.appendChild(ok);
   }
   draw();
-  document.body.appendChild(m);
-  m.style.maxHeight='min(480px,84vh)'; m.style.overflow='auto';
-  { const r=anchor&&anchor.isConnected&&anchor.offsetParent?anchor.getBoundingClientRect():null, h=m.offsetHeight, W=window.innerWidth, H=window.innerHeight;
-    const top=!r?(H-h)/2:r.top-h-8>=8?r.top-h-8:Math.min(r.bottom+8,H-h-8);   // above the button (player is at the bottom), else below
-    m.style.top=Math.max(8,top)+'px'; m.style.left=Math.max(8,Math.min(r?r.left:(W-m.offsetWidth)/2,W-m.offsetWidth-8))+'px'; }
+  document.body.appendChild(m); placePicker(m,anchor,false);
   const first=seg.querySelector('button.on')||seg.querySelector('button'); if(first)first.focus();
 }
 // Like / unlike exactly one thing (scope 'track' | 'release') and mirror it to the wishlist.
@@ -5032,6 +4997,15 @@ $('newPlName').addEventListener('keydown',e=>{if(e.key==='Enter')$('newPlBtn').c
 
 let _menu=null;
 function closeMenu(){if(_menu){_menu.remove();_menu=null;}}
+// A fresh popup menu (replaces any open one), with an optional header line. The caller
+// appends it to the body and positions it (placeMenu).
+function newMenu(title){
+  closeMenu(); const m=el('div','menu'); _menu=m;
+  if(title){ const hdr=el('div','menuhdr'); hdr.textContent=title; m.appendChild(hdr); }
+  return m;
+}
+// A menu entry: icon + label (`label` must be safe HTML); closes the menu, then runs fn.
+function menuItem(m,ic,label,fn){ const x=el('button'); x.type='button'; x.innerHTML=icon(ic)+' '+label; x.onclick=e=>{ e.stopPropagation(); closeMenu(); fn(); }; m.appendChild(x); return x; }
 window.addEventListener('click',e=>{ if(!_menu||_menu.contains(e.target))return; if(_menu._hold&&_menu._hold.contains(e.target)){ delete _menu._hold; return; } closeMenu(); },true);
 function addToPlaylistMenu(anchor,t){
   closeMenu();const m=el('div','menu');_menu=m;
@@ -5085,7 +5059,7 @@ async function openTag(name){
 }
 async function albumMenu(anchor){
   const t=curTrack(); if(!t||!t.releaseUrl){toast('No album for this track');return;}
-  closeMenu(); const m=el('div','menu'); _menu=m;
+  const m=newMenu();
   m.innerHTML='<div role="status" style="padding:8px 12px;color:var(--muted);font-size:12px"><span class="spin" aria-hidden="true"></span> loading album…</div>';
   document.body.appendChild(m); placeMenu(m,anchor);
   let d,err; const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),8000);
@@ -5122,9 +5096,6 @@ function placeMenu(m,anchor){
   m.style.left=Math.max(8, Math.min(r.left, window.innerWidth - m.offsetWidth - 8))+'px';
 }
 
-/* ---------- download: open the release's Bandcamp download page ----------
-   The app no longer downloads files itself; it opens the real Bandcamp page
-   where the user picks the format and downloads (or buys). */
 /* ---------- automatic downloads (free / $0 name-your-price) ----------
    The server's download manager resolves each release: free downloads stream
    straight into the download folder, $0 name-your-price / email-gated ones are
@@ -5193,7 +5164,7 @@ function renderDlPanel(){
   if(focusA){ const f=p.querySelector(`[data-a="${focusA}"]`); if(f)f.focus({preventScroll:true}); }
   const li=p.querySelector('.dllink');
   li.onkeydown=async e=>{ if(e.key!=='Enter')return; const v=li.value.trim(); if(!v)return;
-    try{ const d=await jpost('/api/dl/link',{url:v}); if(!d.ok)throw new Error(d.error||'Not a download link'); li.value=''; li.blur(); toast('Got it — downloading'); pollDl(true); }
+    try{ const d=await jpost('/api/dl/link',{url:v}); if(!d.ok)throw new Error(d.error||'Not a download link'); li.value=''; li.blur(); toast('Got it — downloading'); pollDl(); }
     catch(err){ failToast('Couldn’t use that link',err); } };
 }
 function toggleDlPanel(show){
@@ -5204,7 +5175,7 @@ function toggleDlPanel(show){
 }
 async function dlAction(action,id){
   try{ const d=await jpost('/api/dl/action',{action,id}); if(d&&d.ok===false)throw new Error(d.error); }catch(e){ failToast('Couldn’t do that',e); }
-  pollDl(true);
+  pollDl();
 }
 function dlNotify(){
   DLJOBS.forEach(j=>{ const was=DL_SEEN[j.id]; DL_SEEN[j.id]=j.state; if(!was||was===j.state)return;
@@ -5224,7 +5195,7 @@ let _dlPollSeq=0;
 // Timer: the scheduler's 'dl' task. Active downloads keep polling in the background
 // (every 5 s instead of 1 s); only waiting for an email parks while the app is hidden.
 LIFE.onFg.push(()=>{ if(LIFE.tasks.has('dl'))pollDl(); });   // back in front: refresh the downloads list now
-async function pollDl(now){
+async function pollDl(){
   cancelTask('dl'); const my=++_dlPollSeq;
   let ok=false; try{ const d=await jget('/api/dl/jobs'); if(my!==_dlPollSeq)return; DLJOBS=d.jobs||[]; ok=true; }catch{}
   if(my!==_dlPollSeq)return;
@@ -5287,7 +5258,7 @@ function renderHowto(){
   box.innerHTML=`<div class="howto-h">${icon('info')} What’s an app password?</div>
     <p class="howto-p">It’s <b>not</b> your normal email password. It’s a separate password your email provider creates just for one app, so Bandcamp Digger can read Bandcamp’s emails without ever knowing your real password. You can delete it any time.</p>
     <div class="howto-h">How to get one for ${esc(g.name)}</div>
-    <ol class="howto-steps">${g.steps.map(([t,btn,url],i)=>`<li><div>${t}</div>${btn?`<button type="button" class="ghost howto-btn" data-url="${esc(url)}">${icon('external')} ${esc(btn)}</button>`:''}</li>`).join('')}</ol>
+    <ol class="howto-steps">${g.steps.map(([t,btn,url])=>`<li><div>${t}</div>${btn?`<button type="button" class="ghost howto-btn" data-url="${esc(url)}">${icon('external')} ${esc(btn)}</button>`:''}</li>`).join('')}</ol>
     ${(g.tips||[]).length?`<ul class="howto-tips">${g.tips.map(x=>`<li>${x}</li>`).join('')}</ul>`:''}
     <p class="howto-p small">${ON_ANDROID()?'It’s saved in the app’s private storage on this phone, never shared.':'It’s saved in your Mac’s Keychain, never in the app’s files.'}</p>`;
   box.querySelectorAll('.howto-btn').forEach(b=>b.onclick=()=>openExt(b.dataset.url));
@@ -5356,7 +5327,7 @@ async function download(rel){
     if(d&&d.ok===false)throw new Error(d.error);
     (d.ids||[]).forEach(id=>DL_OPEN_PAID.add(id));
     DLJOBS=d.jobs||DLJOBS; DLJOBS.forEach(j=>{ if(!(j.id in DL_SEEN))DL_SEEN[j.id]=(d.ids||[]).includes(j.id)?'new':j.state; });
-    toggleDlPanel(true); pollDl(true);
+    toggleDlPanel(true); pollDl();
   }catch(e){
     // downloader unavailable: fall back to the Bandcamp download page
     try{ const res=await jget('/api/download?'+new URLSearchParams({url})); openExt((res&&(res.download_page||res.release_url))||url); }
@@ -5364,15 +5335,20 @@ async function download(rel){
     toast('Opening the download page on Bandcamp…');
   }
 }
+// Queue several releases / tracks at once; the downloads panel opens and follows them.
+async function queueDownloads(rels,onQueued){
+  try{ const d=await jpost('/api/dl/enqueue',{releases:rels}); DLJOBS=d.jobs||DLJOBS; DLJOBS.forEach(j=>{ if(!(j.id in DL_SEEN))DL_SEEN[j.id]='new'; });
+    if(onQueued)onQueued();
+    toggleDlPanel(true); pollDl(); toast(`Queued ${rels.length} downloads`); }
+  catch(e){ failToast('Couldn’t queue the downloads',e); }
+}
 async function downloadAll(list){
   const seen=new Set(), rels=[];
   (list||[]).forEach(t=>{ const r=relForDl(t,true); if(r.url&&!seen.has(r.url)){ seen.add(r.url); rels.push(r); DL_REL[r.url]=t; } });
   if(!rels.length){ toast('Nothing to download here'); return; }
   if(!(await askConfirm({title:`Download ${rels.length} release${rels.length!==1?'s':''}?`,icon:'download',ok:`Queue ${rels.length}`,body:'Free ones download right away; name-your-price ones are requested with your email. Paid ones are saved as [LQ] 128 kbps previews to try before you buy.'})))return;
   if(!(await ensureDlSetup()))return;
-  try{ const d=await jpost('/api/dl/enqueue',{releases:rels}); DLJOBS=d.jobs||DLJOBS; DLJOBS.forEach(j=>{ if(!(j.id in DL_SEEN))DL_SEEN[j.id]='new'; });
-    toggleDlPanel(true); pollDl(true); toast(`Queued ${rels.length} downloads`); }
-  catch(e){ failToast('Couldn’t queue the downloads',e); }
+  await queueDownloads(rels);
 }
 // A download is a strong "more of this" signal → follow the artist for future
 // reference (dedup + persistence handled server-side).
@@ -5413,13 +5389,13 @@ function drawExcl(){const b=$('exclList');if(!EXCL.length){b.innerHTML='<div cla
 /* ---------- nav + chips ---------- */
 function visibleStations(){
   let hidden=[], order=[];
-  try{ hidden=JSON.parse(localStorage.getItem('st_hidden')||'[]'); }catch{}
-  try{ order=JSON.parse(localStorage.getItem('st_order')||'[]'); }catch{}
+  try{ hidden=JSON.parse(lsGet('st_hidden')||'[]'); }catch{}
+  try{ order=JSON.parse(lsGet('st_order')||'[]'); }catch{}
   const byName={}; STATIONS.forEach(s=>byName[s.name]=s);
   const names=[...order.filter(n=>byName[n]), ...STATIONS.map(s=>s.name).filter(n=>!order.includes(n))];
   return names.filter(n=>!hidden.includes(n)).map(n=>byName[n]);
 }
-function reorderBuiltinStation(dragName,targetName){ if(dragName===targetName)return; const names=visibleStations().map(s=>s.name); const from=names.indexOf(dragName), to=names.indexOf(targetName); if(from<0||to<0)return; names.splice(to,0,names.splice(from,1)[0]); localStorage.setItem('st_order',JSON.stringify(names)); buildStations(); }
+function reorderBuiltinStation(dragName,targetName){ if(dragName===targetName)return; const names=visibleStations().map(s=>s.name); const from=names.indexOf(dragName), to=names.indexOf(targetName); if(from<0||to<0)return; names.splice(to,0,names.splice(from,1)[0]); lsSet('st_order',JSON.stringify(names)); buildStations(); }
 function buildStations(){
   const nav=$('stationNav'),chips=$('chips');nav.innerHTML='';chips.innerHTML='';
   visibleStations().forEach(st=>{
@@ -5427,7 +5403,7 @@ function buildStations(){
     it.innerHTML=`${icon('radio')} <span style="flex:1;overflow:hidden;text-overflow:ellipsis">${esc(st.name)}</span>`;
     const ed=el('button','stx sti'); ed.innerHTML=icon('pencil'); ed.title='Edit station '+st.name; ed.onclick=e=>{ e.stopPropagation(); openStationModal(st); }; it.appendChild(ed);
     const x=el('button','stx'); x.innerHTML=icon('x'); x.title='Hide station '+st.name;
-    x.onclick=e=>{ e.stopPropagation(); let h=[]; try{ h=JSON.parse(localStorage.getItem('st_hidden')||'[]'); }catch{} if(!h.includes(st.name))h.push(st.name); localStorage.setItem('st_hidden',JSON.stringify(h)); buildStations(); };
+    x.onclick=e=>{ e.stopPropagation(); let h=[]; try{ h=JSON.parse(lsGet('st_hidden')||'[]'); }catch{} if(!h.includes(st.name))h.push(st.name); lsSet('st_hidden',JSON.stringify(h)); buildStations(); };
     it.appendChild(x);
     it.onclick=()=>navTo(()=>playStation(st));
     it.addEventListener('dragstart',e=>{ it.classList.add('dragging'); e.dataTransfer.effectAllowed='move'; e.dataTransfer.setData('text/plain',st.name); });
@@ -5438,8 +5414,8 @@ function buildStations(){
     nav.appendChild(it);
   });
   let hidden=[], order=[];
-  try{ hidden=JSON.parse(localStorage.getItem('st_hidden')||'[]'); }catch{}
-  try{ order=JSON.parse(localStorage.getItem('st_order')||'[]'); }catch{}
+  try{ hidden=JSON.parse(lsGet('st_hidden')||'[]'); }catch{}
+  try{ order=JSON.parse(lsGet('st_order')||'[]'); }catch{}
   if(hidden.length||order.length){
     const r=el('div','navitem small subtle'); r.innerHTML=icon('reset')+' Reset stations';
     r.onclick=()=>{ localStorage.removeItem('st_order'); localStorage.removeItem('st_hidden'); buildStations(); };
@@ -5464,7 +5440,7 @@ $('filtToggle').onclick=()=>{$('filters').classList.toggle('show');};
 // keep the Filters toggle's aria-expanded in sync however the panel is shown/hidden
 new MutationObserver(()=>$('filtToggle').setAttribute('aria-expanded',String($('filters').classList.contains('show')))).observe($('filters'),{attributes:true,attributeFilter:['class']});
 document.querySelectorAll('#scope button').forEach(b=>b.onclick=()=>{
-  if(SCOPE===b.dataset.v)return; SCOPE=b.dataset.v; try{localStorage.setItem('scope',SCOPE);}catch{} renderScope();
+  if(SCOPE===b.dataset.v)return; SCOPE=b.dataset.v; lsSet('scope',SCOPE); renderScope();
   toast(SCOPE==='free'?'Showing only free / name-your-price releases':'Showing all releases');
   if(view.type==='search')runSearch();
   else if(view.type==='textsearch'&&view.cfg&&view.cfg.q)doTextSearch(view.cfg.q);
@@ -5486,16 +5462,16 @@ if($('fYearAdd'))$('fYearAdd').addEventListener('keydown',e=>{if(e.key==='Enter'
 $('fSlice').addEventListener('change',()=>{if(view.type==='search')runSearch();});
 /* Search filters: genre quick-picks. Multi-select chips mirror the Genres field (tap toggles
    one in/out, "Any genre" clears); several genres = releases matching ANY of them. */
-var GEN_PICK=['house','deep-house','tech-house','minimal','techno','dub-techno','electro','breaks','disco','nu-disco','afro-house','melodic-techno','progressive-house','uk-garage','drum-and-bass','jungle','downtempo','ambient','electronica','experimental','hip-hop','jazz'];
+const GEN_PICK=['house','deep-house','tech-house','minimal','techno','dub-techno','electro','breaks','disco','nu-disco','afro-house','melodic-techno','progressive-house','uk-garage','drum-and-bass','jungle','downtempo','ambient','electronica','experimental','hip-hop','jazz'];
 function fTagList(){ return $('fTags').value.split(',').map(s=>s.trim().toLowerCase().replace(/^#/,'').replace(/\s+/g,'-')).filter(Boolean); }
-var _genT=0;
+let _genT=0;
 function syncGenPick(){
   let box=$('genPick'); const inp=$('fTags'); if(!inp)return;
   if(!box){ box=el('div','tchips genpick'); box.id='genPick'; box.setAttribute('role','group'); box.setAttribute('aria-label','Genres (pick any)');
     const lb=el('label'); lb.textContent='Quick genres — tap any'; lb.setAttribute('aria-hidden','true');
     const cell=el('div','genpickcell'); cell.append(lb,box); $('filters').appendChild(cell);
     inp.addEventListener('input',()=>syncGenPick()); }
-  const sel=fTagList(), list=[...new Set([...sel,...(GEN_PICK||[])])];
+  const sel=fTagList(), list=[...new Set([...sel,...GEN_PICK])];
   box.innerHTML='';
   const mk=(label,on,fn)=>{ const b=el('button','tchip'+(on?' on':'')); b.type='button'; b.textContent=label; b.setAttribute('aria-pressed',String(on)); b.onclick=fn; box.appendChild(b); };
   mk('Any genre',!sel.length,()=>setGen([]));
@@ -5512,7 +5488,7 @@ function applyTheme(bw){
   document.body.classList.toggle('bw',bw);
   for(const k in _cssVarCache)delete _cssVarCache[k];
   const b=$('themeBtn'); if(b){ b.innerHTML=icon('contrast')+`<span class="lbl">${bw?'Color':'B&amp;W'}</span>`; b.title=bw?'Switch to the color theme':'Switch to the black & white theme'; }
-  try{localStorage.setItem('bw',bw?'1':'');}catch{}
+  lsSet('bw',bw?'1':'');
 }
 $('themeBtn').onclick=()=>applyTheme(!document.body.classList.contains('bw'));
 
@@ -5550,7 +5526,7 @@ function applyIcons(){
       npBuy:'Cart / buy',npDl:'Download this track',npDlRel:'Download the whole release',waveToggle:'Waveform',muteBtn:'Mute',bShuffle:'Shuffle',bRepeat:'Repeat queue',bPrev:'Previous track',bNext:'Next track',npClose:'Close player'};
     for(const k in T)if($(k))$(k).dataset.tip=T[k]; }
   if($('npInfo'))bindInfo($('npInfo'),'Player icons',()=>[['Player',document.querySelectorAll('.player button')]]);
-  toggleSidebar((()=>{try{return localStorage.getItem('sideHidden')==='1';}catch{return false;}})(),true);
+  toggleSidebar(lsGet('sideHidden')==='1',true);
   $('helpBtn').innerHTML=icon('keyboard'); $('helpBtn').classList.add('icon');
   $('dlBtn').innerHTML=icon('download')+'<span class="lbl">Downloads</span><span class="dlbadge" id="dlN" style="display:none"></span>';
   $('filtToggle').insertAdjacentHTML('afterbegin',icon('sliders'));
@@ -5563,7 +5539,7 @@ async function loadVersion(){
     if(el)el.textContent=`v${v.version} (${v.build})`;}catch{}
 }
 function initCollapsibles(){
-  let saved={}; try{ saved=JSON.parse(localStorage.getItem('collapsed')||'{}'); }catch{}
+  let saved={}; try{ saved=JSON.parse(lsGet('collapsed')||'{}'); }catch{}
   document.querySelectorAll('.side .navsec').forEach(sec=>{
     const h=sec.querySelector('h3'); if(!h)return;
     const key=h.textContent.trim();
@@ -5571,9 +5547,9 @@ function initCollapsibles(){
     h.setAttribute('role','button'); h.tabIndex=0; h.setAttribute('aria-expanded',String(!sec.classList.contains('collapsed')));
     h.onclick=()=>{
       sec.classList.toggle('collapsed'); h.setAttribute('aria-expanded',String(!sec.classList.contains('collapsed')));
-      let s={}; try{ s=JSON.parse(localStorage.getItem('collapsed')||'{}'); }catch{}
+      let s={}; try{ s=JSON.parse(lsGet('collapsed')||'{}'); }catch{}
       if(sec.classList.contains('collapsed'))s[key]=1; else delete s[key];
-      localStorage.setItem('collapsed',JSON.stringify(s));
+      lsSet('collapsed',JSON.stringify(s));
     };
   });
 }
@@ -5635,25 +5611,26 @@ function a11y(root){
 }
 new MutationObserver(ms=>{ for(const m of ms)m.addedNodes.forEach(a11y); }).observe(document.body,{childList:true,subtree:true});
 a11y(document.body);
+const FANFEED_EVERY_MS=20*60*1000, FEED_BADGE_EVERY_MS=30*60*1000;   // background checks (parked while hidden)
 async function init(){
   applyIcons();
   renderScope();
   initCollapsibles();
   loadVersion();
   loadHistory(); syncListenedCnt();
-  applyTheme(localStorage.getItem('bw')==='' ? false : true);  // B&W by default
+  applyTheme(lsGet('bw')==='' ? false : true);  // B&W by default
   buildStations();
   loadStations();
   await loadAccount();
   await Promise.all([loadLiked(),loadPlaylists(),loadCart(),loadFavFans()]);
-  every('fanfeed',20*60*1000,()=>checkFanFeed(false),4000);   // paused in the background, caught up on return
+  every('fanfeed',FANFEED_EVERY_MS,()=>checkFanFeed(false),4000);   // paused in the background, caught up on return
   try{const fw=await jget('/api/follows');FOLLOWS=fw.follows||[];syncFollowNav();}catch(e){ failToast('Couldn’t load your follows',e); }
   try{const pd=await jget('/api/played');(pd.played||[]).forEach(u=>u&&PLAYED_URLS.add(u));}catch(e){ console.warn('played',e); }  // authoritative heard-set for station filtering (optional)
   loadTags();
   await loadExcl();
   openFreeFinds();   // every launch starts in Free Finds (it never autoplays; a notification tap still opens Fan Feed via __bcdOpen)
-  every('feedbadge',30*60*1000,refreshFeedBadge);
-  loadDlSettings(); pollDl(true);
+  every('feedbadge',FEED_BADGE_EVERY_MS,refreshFeedBadge);
+  loadDlSettings(); pollDl();
 }
 /* ============================== phone / touch layer ==============================
    Everything here is inert at >760px. Drawer, overflow menu, row action sheet,
@@ -5671,7 +5648,7 @@ function applyLayoutMode(){
   { const q=$('q'); if(q)q.placeholder=PHONE.matches?'Search artists, tracks, albums, tags':'Search artists, tracks, albums, tags…  ( / )'; }
   if(PHONE.matches){ setDrawer(false); $('sideBtn').innerHTML=icon('menu'); }
   else { app.classList.remove('side-open'); closeNowPlaying(true); $('sideBtn').removeAttribute('aria-expanded'); $('sideBtn').innerHTML=icon('sidebar');
-    toggleSidebar((()=>{try{return localStorage.getItem('sideHidden')==='1';}catch{return false;}})(),true); }
+    toggleSidebar(lsGet('sideHidden')==='1',true); }
 }
 PHONE.addEventListener&&PHONE.addEventListener('change',applyLayoutMode);
 applyLayoutMode();

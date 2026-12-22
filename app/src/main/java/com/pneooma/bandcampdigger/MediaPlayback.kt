@@ -3,7 +3,6 @@ package com.pneooma.bandcampdigger
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -24,6 +23,8 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+
+private const val TAG = "BcdMedia"
 
 /** C6: what the page reports as loaded in its player. [at] is when the position was
  *  sampled (elapsedRealtime), so the position can be extrapolated while playing. */
@@ -68,7 +69,7 @@ data class NowPlaying(
                     .take(600).toIntArray(),
             )
         } catch (e: Exception) {
-            Log.w("BcdMedia", "bad setNowPlaying payload: ${e.message}"); null
+            Log.w(TAG, "bad setNowPlaying payload: ${e.message}"); null
         }
     }
 }
@@ -111,7 +112,7 @@ object ArtCache {
             else c.inputStream.use { readCapped(it) }?.let { decode(it) }
         } finally { c.disconnect() }
     } catch (e: Exception) {
-        Log.w("BcdMedia", "artwork failed: ${e.message}"); null
+        Log.w(TAG, "artwork failed: ${e.message}"); null
     }
 
     private fun readCapped(input: InputStream): ByteArray? {
@@ -299,6 +300,5 @@ class MediaNotifier(
         private const val ACT_MEDIA_BUTTON = PREFIX + "BUTTON"
         private const val CA_LIKE = "bcd.like"
         private const val CA_DISLIKE = "bcd.dislike"
-        private val ACTIONS = listOf("prev", "next", "play", "pause", "like", "dislike", "dismissed")
     }
 }

@@ -101,5 +101,60 @@ class SearchPageTests(unittest.TestCase):
         self.assertEqual([r.title for r in rels2], ["T3", "T4", "T5"])
 
 
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://bandcamp.com/x", code, "err", {}, None)
+
+
+class FetchRetryTests(unittest.TestCase):
+    """_get_text / _post_json share one retry loop (_fetch); _support stubs the
+    limiter and the backoff sleep."""
+
+    def script(self, *outcomes):
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req)
+            r = outcomes[len(calls) - 1]
+            if isinstance(r, BaseException):
+                raise r
+            return _Resp(r)
+        return calls, mock.patch("urllib.request.urlopen", fake_urlopen)
+
+    def test_retries_5xx_then_succeeds(self):
+        calls, p = self.script(_http_error(503), b"hello")
+        with p:
+            self.assertEqual(bot._get_text("https://bandcamp.com/x"), "hello")
+        self.assertEqual(len(calls), 2)
+
+    def test_retries_transient_network_error(self):
+        calls, p = self.script(TimeoutError("slow"), b'{"ok": 1}')
+        with p:
+            self.assertEqual(bot._post_json("https://bandcamp.com/x", {"a": 1}), {"ok": 1})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1].get_method(), "POST")
+        self.assertEqual(calls[1].data, b'{"a": 1}')
+
+    def test_client_error_is_not_retried(self):
+        calls, p = self.script(_http_error(404))
+        with p, self.assertRaises(urllib.error.HTTPError):
+            bot._get_text("https://bandcamp.com/x")
+        self.assertEqual(len(calls), 1)
+
+    def test_gives_up_after_max_tries(self):
+        calls, p = self.script(*[_http_error(429)] * bot.MAX_HTTP_TRIES)
+        with p, self.assertRaises(urllib.error.HTTPError) as cm:
+            bot._get_text("https://bandcamp.com/x")
+        self.assertEqual(cm.exception.code, 429)
+        self.assertEqual(len(calls), bot.MAX_HTTP_TRIES)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -88,7 +88,7 @@ class Packs(unittest.TestCase):
 
     def test_ambiguous_tags_are_paired(self):
         for lane in ff.GENRE_PACKS["minimal"][1]:
-            self.assertTrue(lane != ("minimal",))
+            self.assertNotEqual(lane, ("minimal",))
         self.assertNotIn(("garage",), ff.GENRE_PACKS["uk-garage"][1])
 
     def test_packs_metadata(self):
@@ -109,7 +109,6 @@ class MultiPack(unittest.TestCase):
         self.assertEqual(ff.normalize_pack(""), ff.DANCE_ALL)
         self.assertEqual(ff.normalize_pack("house,dance-all"), ff.DANCE_ALL)
         self.assertEqual(ff.normalize_pack(",".join(ff.GENRE_PACKS)), ff.DANCE_ALL)
-        self.assertEqual(ff.pack_label("techno,house"), "House + Techno")
 
     def test_lanes_are_the_union_round_robin(self):
         lanes = ff.pack_lanes("house,acid")
@@ -388,6 +387,7 @@ class PoolAndFind(unittest.TestCase):
         self.assertEqual(r["slice"], "top")
         r = ff.find(pack="house", surprise=True, max_results=10, budget=1, fetch=fake, now=NOW)
         self.assertEqual(r["slice"], "rand")
+        self.assertTrue(fake.calls)
         self.assertTrue(all(c[2] in ff.VALID_SLICES for c in fake.calls))
 
     def test_smart_search_uses_cotags(self):

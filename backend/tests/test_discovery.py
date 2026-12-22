@@ -136,7 +136,7 @@ class TasteScoringTests(unittest.TestCase):
         three = self.prof([like(i, "Burial") for i in range(1, 4)])
         five = self.prof([like(i, "Burial") for i in range(1, 6)])
         cand = {"artist": "burial", "releaseUrl": "https://burial.bc/album/new"}
-        m1, h1 = feed.taste_multiplier(cand, one)
+        m1, _ = feed.taste_multiplier(cand, one)
         m3, h3 = feed.taste_multiplier(cand, three)
         m5, _ = feed.taste_multiplier(cand, five)
         self.assertGreater(m1, 1.0)
@@ -447,7 +447,7 @@ class SmartfeedEndpointTests(unittest.TestCase):
         self.assertEqual(kw["liked_urls"], ["https://l1.bc/album/x"])
 
     def test_unknown_seed_falls_back_to_all(self):
-        (_c, d), build = self.call({"seed": "bogus"})
+        _resp, build = self.call({"seed": "bogus"})
         self.assertEqual(build.call_args.kwargs["seed_mode"], "all")
 
     def test_likes_empty_reason(self):

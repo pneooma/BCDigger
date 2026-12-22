@@ -9,6 +9,8 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.util.Log
 
+private const val TAG = "BcdMedia"
+
 /**
  * Notification cover with the track's waveform laid exactly under the system media
  * card's seek bar, mirrored around the seek line, so the moving dot shows where you are
@@ -49,7 +51,7 @@ object WaveArt {
         val k = listOf(np.artUrl, cover?.let { System.identityHashCode(it) }, np.wave.contentHashCode())
         if (k == key) return out
         val bmp = try { render(np.wave, cover) } catch (e: Throwable) {
-            Log.w("BcdMedia", "waveform art failed: ${e.message}"); cover
+            Log.w(TAG, "waveform art failed: ${e.message}"); cover
         }
         key = k; out = bmp
         return bmp

@@ -158,7 +158,7 @@ class MainActivity : ComponentActivity() {
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 // Default (false) kills the whole app. Rebuild the activity instead.
-                Log.w("BcdMain", "WebView renderer gone (crash=${detail.didCrash()})")
+                Log.w(TAG, "WebView renderer gone (crash=${detail.didCrash()})")
                 destroyWeb()
                 if (!isFinishing) recreate()
                 return true
@@ -325,7 +325,7 @@ class MainActivity : ComponentActivity() {
         return try {
             startService(Intent(this, BackendService::class.java)); serviceError = null; true
         } catch (e: Exception) {
-            Log.e("BcdMain", "couldn't start backend service", e)
+            Log.e(TAG, "couldn't start backend service", e)
             serviceError = "Couldn't start the backend service.\n${e.message ?: ""}"
             if (::overlay.isInitialized) showError(serviceError!!)
             false
@@ -424,6 +424,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val TAG = "BcdMain"
         private var current: java.lang.ref.WeakReference<MainActivity>? = null
 
         /** Main thread. Delivers window.__bcdMedia(action, arg) if our page is up. */

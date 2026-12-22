@@ -246,7 +246,6 @@ def _mig_v4(conn: sqlite3.Connection) -> None:
 
 
 _MIGRATIONS = (_mig_v1, _mig_v2, _mig_v3, _mig_v4)
-SCHEMA_VERSION = len(_MIGRATIONS)
 
 
 def _prune(conn: sqlite3.Connection, now: Optional[float] = None) -> None:

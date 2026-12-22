@@ -290,7 +290,7 @@ def helper_html(name: str, items: list, failed: list) -> str:
     buy dialog in the user's own browser, where its cart lives) + the cart link."""
     e = html.escape
     rows = []
-    for i, it in enumerate(items):
+    for it in items:
         price = it.get("unit_price")
         ptxt = (f"{price:g} {e(it.get('currency') or '')}".strip() + ("+" if it.get("nyp") else "")) \
             if price else "name your price"

@@ -11,7 +11,11 @@ class BcdApp : Application() {
         // the activity inflating its views, instead of on the main thread.
         Thread({
             try { NativeBridge.py().callAttr("prewarm") }
-            catch (e: Throwable) { Log.w("BcdApp", "Python prewarm failed: ${e.message}") }
+            catch (e: Throwable) { Log.w(TAG, "Python prewarm failed: ${e.message}") }
         }, "bcd-py-warm").apply { priority = Thread.NORM_PRIORITY + 1 }.start()
+    }
+
+    private companion object {
+        const val TAG = "BcdApp"
     }
 }

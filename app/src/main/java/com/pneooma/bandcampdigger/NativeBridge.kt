@@ -11,7 +11,6 @@ import android.util.Log
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
-import java.io.File
 
 /** Static helpers called from Python (hooks) and from the JS bridge. Holds only
  *  the Application context — never an Activity or a View. */
@@ -86,7 +85,7 @@ object NativeBridge {
         android.webkit.CookieManager.getInstance().apply {
             removeAllCookies(null); flush()
         }
-        return Unit.let { Log.i(TAG, "logout: $r") }
+        Log.i(TAG, "logout: $r")
     }
 }
 

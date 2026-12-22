@@ -22,10 +22,12 @@ import http.client
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, asdict, field
+from contextlib import contextmanager
+from dataclasses import dataclass, asdict
 from typing import Iterator
 
 DISCOVER_URL = "https://bandcamp.com/api/discover/1/discover_web"
@@ -98,7 +100,6 @@ class _RateLimiter:
       the rate and step aside for ~1 s whenever a foreground request ran recently.
     """
     def __init__(self, rate: float = 2.0):
-        import threading
         self.min_interval = 1.0 / rate if rate > 0 else 0.0
         self._next_allowed = 0.0
         self._lock = threading.Lock()
@@ -142,12 +143,10 @@ class _RateLimiter:
                 self._strikes = 0
 
 
-import threading as _threading
-from contextlib import contextmanager as _contextmanager
-_PRIO = _threading.local()
+_PRIO = threading.local()   # per-thread nesting depth of background()
 
 
-@_contextmanager
+@contextmanager
 def background():
     """Mark this thread's Bandcamp requests as background (bulk) work."""
     _PRIO.bg = getattr(_PRIO, "bg", 0) + 1
@@ -187,56 +186,53 @@ _TRANSIENT = (urllib.error.URLError, TimeoutError, ConnectionError,
               http.client.IncompleteRead)
 
 
+def _fetch(make_request, read, timeout: int):
+    """Rate-limited urlopen with retries: up to MAX_HTTP_TRIES attempts on 429 /
+    5xx (a 429 also pauses all Bandcamp traffic) and on transient network errors.
+    `make_request()` builds a fresh Request per attempt; `read(resp)` turns the
+    response into the return value. Anything else, or the last failure, raises."""
+    for attempt in range(MAX_HTTP_TRIES):
+        _LIMITER.acquire()
+        req = make_request()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out = read(resp)
+            _LIMITER.note_ok()
+            return out
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                _LIMITER.note_throttle(_retry_after(e))
+            if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
+                _backoff(attempt, e)
+                continue
+            raise
+        except _TRANSIENT:
+            if attempt < MAX_HTTP_TRIES - 1:
+                _backoff(attempt)
+                continue
+            raise
+
+
 def _post_json(url: str, payload: dict, timeout: int = 30,
                cookie: str | None = None) -> dict:
     data = json.dumps(payload).encode("utf-8")
-    for attempt in range(MAX_HTTP_TRIES):
-        _LIMITER.acquire()
-        req = urllib.request.Request(
+    return _fetch(
+        lambda: urllib.request.Request(
             url, data=data,
             headers=_headers(cookie, {"Content-Type": "application/json"}),
             method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                out = json.loads(resp.read().decode("utf-8"))
-            _LIMITER.note_ok()
-            return out
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                _LIMITER.note_throttle(_retry_after(e))
-            if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
-                _backoff(attempt, e)
-                continue
-            raise
-        except _TRANSIENT:
-            if attempt < MAX_HTTP_TRIES - 1:
-                _backoff(attempt)
-                continue
-            raise
+        ),
+        lambda resp: json.loads(resp.read().decode("utf-8")),
+        timeout,
+    )
 
 
 def _get_text(url: str, timeout: int = 30, cookie: str | None = None) -> str:
-    for attempt in range(MAX_HTTP_TRIES):
-        _LIMITER.acquire()
-        req = urllib.request.Request(url, headers=_headers(cookie))
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                out = resp.read().decode("utf-8", errors="replace")
-            _LIMITER.note_ok()
-            return out
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                _LIMITER.note_throttle(_retry_after(e))
-            if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
-                _backoff(attempt, e)
-                continue
-            raise
-        except _TRANSIENT:
-            if attempt < MAX_HTTP_TRIES - 1:
-                _backoff(attempt)
-                continue
-            raise
+    return _fetch(
+        lambda: urllib.request.Request(url, headers=_headers(cookie)),
+        lambda resp: resp.read().decode("utf-8", errors="replace"),
+        timeout,
+    )
 
 
 def fetch_identity(cookie: str) -> dict:

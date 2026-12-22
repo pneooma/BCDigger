@@ -137,13 +137,6 @@ def normalize_pack(pack) -> str:
     return ",".join(ids)
 
 
-def pack_label(pack) -> str:
-    ids = pack_ids(pack)
-    if not ids:
-        return "All dance"
-    return " + ".join(GENRE_PACKS[p][0] for p in ids)
-
-
 def pack_lanes(pack: str, deep: bool = False, extra_tags=None, rng=None) -> list:
     """Lanes (tag tuples) for a pack, ordered so that the first budget covers
     every genre with the best co-tag before going deeper. Custom tags

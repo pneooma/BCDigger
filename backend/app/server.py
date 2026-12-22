@@ -270,13 +270,11 @@ STATE = {
     "carts": _load_carts(_cfg),   # in-app carts of releases / tracks to buy (C7)
     "fav_fans": _cfg.get("fav_fans") or [],  # favourite supporters (fan feed)
 }
-STATE["cart"] = STATE["carts"][0]["items"]   # legacy alias: the first cart's items (read-only mirror)
 
 
 def _norm_name(s: str) -> str:
     """Loose name key for matching typed label names to Bandcamp bands:
     accents folded, case-folded, punctuation and spacing dropped."""
-    import unicodedata
     s = unicodedata.normalize("NFKD", str(s or ""))
     s = "".join(c for c in s if not unicodedata.combining(c)).casefold()
     return re.sub(r"[^0-9a-z\u0370-\u03ff\u0400-\u04ff\u0600-\u06ff\u3040-\u9fff]+", "", s)
@@ -1206,7 +1204,6 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, 400)
             STATE["carts"] = carts
-            STATE["cart"] = carts[0]["items"]
             cfg = load_config()
             cfg["carts"] = carts
             cfg.pop("cart", None)   # migrated (see _load_carts)

@@ -49,7 +49,10 @@ class _ServerCase(unittest.TestCase):
         return c
 
     def get(self, c, path, headers=None):
-        c.request("GET", path, headers=headers or {})
+        # The app's own WebView always carries the per-launch API secret.
+        h = {"Cookie": f"{server.TOKEN_COOKIE}={server.API_TOKEN}"}
+        h.update(headers or {})
+        c.request("GET", path, headers=h)
         r = c.getresponse()
         return r, r.read()
 

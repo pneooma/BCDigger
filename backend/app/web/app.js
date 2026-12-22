@@ -11,11 +11,18 @@ const isAbort=e=>!!e&&e.name==='AbortError';
 const errMsg=(e,fallback)=>(e&&e.message)||(typeof e==='string'&&e)||fallback||'Something went wrong';
 // fetch → JSON. Throws on network failure, non-2xx status, or a non-JSON body, so a
 // failure can never be mistaken for an empty result. AbortErrors propagate untouched.
-async function jfetch(u,opts){
+// Every /api call carries the app's per-launch secret as an HttpOnly cookie. A sign-out
+// that wipes the WebView's cookies drops it too: on 401 {reauth} load / once (which
+// hands it back in the app's own WebView) and retry the call.
+let _reauthP=null;
+const reauth=()=>_reauthP||(_reauthP=fetch('/',{cache:'no-store',credentials:'same-origin'})
+  .then(r=>r.ok).catch(()=>false).finally(()=>setTimeout(()=>{ _reauthP=null; },0)));
+async function jfetch(u,opts,_again){
   let res;
   try{ res=await fetch(u,opts); }
   catch(e){ if(isAbort(e))throw e; throw new Error('Network error — is the app still running?'); }
   let data=null; try{ data=await res.json(); }catch{}
+  if(res.status===401&&data&&data.reauth&&!_again&&await reauth())return jfetch(u,opts,true);
   if(!res.ok){ const err=new Error((data&&data.error)||`Server error (${res.status})`); err.status=res.status; err.data=data; throw err; }
   if(data==null)throw new Error('Unexpected response from the app server');
   return data;

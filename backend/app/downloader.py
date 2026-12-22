@@ -34,6 +34,7 @@ import threading
 import time
 import uuid
 import shutil
+import ssl
 import struct
 import weakref
 import zipfile
@@ -419,6 +420,15 @@ def filename_from_disposition(cd: str | None, url: str) -> str:
     return safe_name(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
 
 
+def _inside(path: str, root: str) -> bool:
+    """True if `path` is `root` or anywhere below it (symlinks resolved)."""
+    try:
+        p, r = os.path.realpath(path), os.path.realpath(root)
+    except (OSError, ValueError):
+        return False
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+
+
 def unique_path(path: str) -> str:
     if not os.path.exists(path):
         return path
@@ -635,15 +645,34 @@ def keychain_set(account: str, password: str) -> bool:
     return platform_hooks.secret_set(account, password)
 
 
+def _imap_connect(host: str):
+    """IMAP over TLS *with* certificate + hostname verification. (imaplib's
+    default context, ssl._create_stdlib_context, verifies nothing — anyone on
+    the network path could pose as the mail server and collect the app
+    password.)"""
+    return imaplib.IMAP4_SSL(host, timeout=30, ssl_context=ssl.create_default_context())
+
+
 # --------------------------------------------------------------------------- #
 # HTTP (Bandcamp / bcbits only, redirects included)
 # --------------------------------------------------------------------------- #
+def _cookie_for(url: str, cookie):
+    """The session cookie only ever travels over https (Python's sockets don't
+    go through Android's network security config, so nothing else stops a
+    cleartext http:// link from leaking it)."""
+    return cookie if (url or "").lower().startswith("https://") else None
+
+
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not host_ok(newurl):
             raise urllib.error.HTTPError(newurl, code, "redirect off Bandcamp refused",
                                          headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not newurl.lower().startswith("https://"):
+            for k in [k for k in new.headers if k.lower() == "cookie"]:
+                del new.headers[k]          # https -> http downgrade: drop the session
+        return new
 
 
 class Http:
@@ -653,7 +682,7 @@ class Http:
     def get_text(self, url: str, cookie: str | None) -> str:
         if not host_ok(url):
             raise DownloadError("refused a non-Bandcamp URL")
-        return bot._get_text(url, cookie=cookie)
+        return bot._get_text(url, cookie=_cookie_for(url, cookie))
 
     def post(self, url: str, data: bytes, ctype: str, cookie: str | None,
              referer: str = "") -> str:
@@ -664,14 +693,14 @@ class Http:
             hdr["Referer"] = referer
             p = urllib.parse.urlparse(referer)
             hdr["Origin"] = f"{p.scheme}://{p.netloc}"
-        req = urllib.request.Request(url, data=data, headers=bot._headers(cookie, hdr))
+        req = urllib.request.Request(url, data=data, headers=bot._headers(_cookie_for(url, cookie), hdr))
         with self._op.open(req, timeout=30) as r:
             return r.read().decode("utf-8", errors="replace")
 
     def open(self, url: str, cookie: str | None):
         if not host_ok(url):
             raise DownloadError("refused a non-Bandcamp URL")
-        return self._op.open(urllib.request.Request(url, headers=bot._headers(cookie)),
+        return self._op.open(urllib.request.Request(url, headers=bot._headers(_cookie_for(url, cookie))),
                              timeout=60)
 
 
@@ -718,7 +747,7 @@ class Downloader:
         self.cache_dir = cache_dir or CACHE_DIR
         self.http = http or Http()
         self._kc_get, self._kc_set = kc_get, kc_set
-        self._imap_factory = imap_factory or (lambda host: imaplib.IMAP4_SSL(host, timeout=30))
+        self._imap_factory = imap_factory or _imap_connect
         self._lock = threading.RLock()
         self._jobs: list = []
         self._queue: collections.deque = collections.deque()
@@ -746,6 +775,7 @@ class Downloader:
 
     def save_settings(self, body: dict) -> dict:
         s = self.settings()
+        old_host, old_user = s["imap_host"], s["imap_user"]
         for k in ("email", "country", "postcode", "folder", "imap_host", "imap_user"):
             if k in body:
                 s[k] = str(body.get(k) or "").strip()[:300]
@@ -759,7 +789,15 @@ class Downloader:
             s["folder"] = DEFAULTS["folder"]
         if s["imap_user"] and not s["imap_host"]:
             s["imap_host"] = guess_imap_host(s["imap_user"])
+        if _inside(os.path.expanduser(s["folder"]), platform_hooks.support_dir()):
+            raise DownloadError("downloads can't go into the app's private data folder")
         pw = re.sub(r"\s+", "", str(body.get("imap_password") or ""))   # app passwords are shown in groups of 4
+        # The saved password is only ever sent to the server it was entered for:
+        # pointing the same address at another server needs it typed again.
+        if (not pw and s["imap_user"] and s["imap_user"] == old_user
+                and s["imap_host"].lower() != (old_host or "").lower()
+                and old_host and self._kc_get(s["imap_user"])):
+            raise DownloadError("enter the app password again to change the inbox server")
         if pw and s["imap_user"]:
             if not self._kc_set(s["imap_user"], str(pw)):
                 raise DownloadError("couldn't save the inbox password to the Keychain")

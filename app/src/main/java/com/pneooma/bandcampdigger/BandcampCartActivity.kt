@@ -95,6 +95,8 @@ class BandcampCartActivity : ComponentActivity() {
 
         web.settings.apply {
             javaScriptEnabled = true; domStorageEnabled = true
+            allowFileAccess = false; allowContentAccess = false
+            setGeolocationEnabled(false)
             setSupportMultipleWindows(false)   // payment pop-ups open in this view
         }
         CookieManager.getInstance().setAcceptCookie(true)
@@ -177,6 +179,8 @@ class BandcampCartActivity : ComponentActivity() {
     private fun maybeInject() {
         val items = prepared ?: return
         if (phase != ADDING || !pageReady) return
+        // Only ever into a *.bandcamp.com page (the one that just finished loading).
+        if (web.url?.let { isBandcamp(it) } != true) return
         injectedAt = SystemClock.elapsedRealtime()
         web.evaluateJavascript(ADD_JS.replace("__ITEMS__", items.toString()), null)
     }
@@ -255,7 +259,7 @@ class BandcampCartActivity : ComponentActivity() {
                 component = null; selector = null; addCategory(Intent.CATEGORY_BROWSABLE)
             } else Intent(Intent.ACTION_VIEW, Uri.parse(url))
             startActivity(i)
-        } catch (e: Exception) { Log.d(TAG, "can't open $url: ${e.message}") }
+        } catch (e: Exception) { Log.d(TAG, "can't open a ${Uri.parse(url).scheme}: link: ${e.javaClass.simpleName}") }
     }
 
     private fun destroyWeb() {

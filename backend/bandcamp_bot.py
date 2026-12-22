@@ -19,8 +19,10 @@ from __future__ import annotations
 import email.utils
 import html
 import http.client
+import ipaddress
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -29,6 +31,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 from typing import Iterator
+from urllib.parse import urlparse, urlunparse
 
 DISCOVER_URL = "https://bandcamp.com/api/discover/1/discover_web"
 USER_AGENT = (
@@ -77,6 +80,90 @@ class Release:
 # --------------------------------------------------------------------------- #
 # HTTP helpers
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Where the Bandcamp session cookie may go
+# --------------------------------------------------------------------------- #
+# urllib's default redirect handler copies every request header -- including
+# Cookie -- onto the redirected request, whatever the new host and scheme. A
+# Bandcamp page that redirects off-site (an artist's custom domain, which the
+# artist controls) would otherwise receive the user's session cookie, possibly
+# over plain http. The handler below, installed as urllib's global opener, strips
+# credentials from any redirect that leaves Bandcamp's own hosts over https,
+# and refuses redirects from there into loopback / private networks (SSRF).
+_BANDCAMP_ROOTS = ("bandcamp.com", "bcbits.com")
+MAX_PAGE_BYTES = 16 * 1024 * 1024   # a release page is ~0.5 MB
+
+
+def _host_in(host: str, roots=_BANDCAMP_ROOTS) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == r or host.endswith("." + r) for r in roots)
+
+
+def secure_url(url: str) -> str:
+    """http://<bandcamp host>/... -> https://... (Bandcamp is https-only anyway,
+    and the first request would otherwise carry the cookie in cleartext)."""
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return url
+    if p.scheme == "http" and _host_in(p.hostname or ""):
+        return urlunparse(p._replace(scheme="https"))
+    return url
+
+
+def cookie_host_ok(url: str) -> bool:
+    """May the Bandcamp session cookie be sent to `url`? Only https to Bandcamp."""
+    try:
+        p = urlparse(url)
+        return p.scheme == "https" and _host_in(p.hostname or "")
+    except ValueError:
+        return False
+
+
+def _resolves_public(host: str) -> bool:
+    """True if every address `host` resolves to is a public (global) one."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return True
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirects keep credentials only while they stay on https Bandcamp hosts,
+    and never lead into loopback / private address space."""
+
+    _CREDENTIAL_HEADERS = ("Cookie", "Authorization")
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            p = urlparse(newurl)
+            host = p.hostname or ""
+        except ValueError:
+            raise urllib.error.HTTPError(newurl, code, "bad redirect", headers, fp)
+        if p.scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(newurl, code, "redirect to forbidden scheme", headers, fp)
+        if not _host_in(host) and not _resolves_public(host):
+            raise urllib.error.HTTPError(newurl, code, "redirect to a private address", headers, fp)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not cookie_host_ok(newurl):
+            for h in self._CREDENTIAL_HEADERS:
+                new.remove_header(h)
+        return new
+
+
+urllib.request.install_opener(urllib.request.build_opener(SafeRedirectHandler))
+
+
 def _headers(cookie: str | None = None, extra: dict | None = None) -> dict:
     h = {"User-Agent": USER_AGENT}
     if cookie:
@@ -213,8 +300,18 @@ def _fetch(make_request, read, timeout: int):
             raise
 
 
+def _read_capped(resp, limit: int = MAX_PAGE_BYTES) -> bytes:
+    body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError(f"response larger than {limit} bytes")
+    return body
+
+
 def _post_json(url: str, payload: dict, timeout: int = 30,
                cookie: str | None = None) -> dict:
+    url = secure_url(url)
+    if cookie and not cookie_host_ok(url):
+        cookie = None
     data = json.dumps(payload).encode("utf-8")
     return _fetch(
         lambda: urllib.request.Request(
@@ -222,15 +319,18 @@ def _post_json(url: str, payload: dict, timeout: int = 30,
             headers=_headers(cookie, {"Content-Type": "application/json"}),
             method="POST",
         ),
-        lambda resp: json.loads(resp.read().decode("utf-8")),
+        lambda resp: json.loads(_read_capped(resp).decode("utf-8")),
         timeout,
     )
 
 
 def _get_text(url: str, timeout: int = 30, cookie: str | None = None) -> str:
+    url = secure_url(url)
+    if cookie and not cookie_host_ok(url):
+        cookie = None
     return _fetch(
         lambda: urllib.request.Request(url, headers=_headers(cookie)),
-        lambda resp: resp.read().decode("utf-8", errors="replace"),
+        lambda resp: _read_capped(resp).decode("utf-8", errors="replace"),
         timeout,
     )
 

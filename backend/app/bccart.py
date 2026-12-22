@@ -58,6 +58,7 @@ except Exception:  # noqa: BLE001 — keep the module importable on its own
            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 MAX_ITEMS = 200
+MAX_PAGE_BYTES = 16 * 1024 * 1024   # a release page is ~0.5 MB
 CART_URL = "https://bandcamp.com/cart"
 DL_FREE, DL_PAID = 1, 2      # TralbumData.FREE / .PAID (download_pref)
 
@@ -88,7 +89,10 @@ def _fetch(url: str, timeout: int = 20) -> str:
         })
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", errors="replace")
+                body = resp.read(MAX_PAGE_BYTES + 1)
+                if len(body) > MAX_PAGE_BYTES:
+                    raise ValueError("page too large")
+                return body.decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 raise
@@ -159,6 +163,9 @@ def cart_entry(tralbum: dict, band_id: int | None, item: dict | None = None) -> 
         bid = int(bid)
     except (TypeError, ValueError):
         return {"error": "no band id on the page"}
+    url = str(tralbum.get("url") or item.get("track_url") or item.get("url") or "")
+    if urlparse(url).scheme not in ("http", "https"):
+        return {"error": "no web link for this item"}
     return {
         "item_type": "a" if ttype == "album" else "t",
         "item_id": item_id,
@@ -169,7 +176,7 @@ def cart_entry(tralbum: dict, band_id: int | None, item: dict | None = None) -> 
         "currency": str(item.get("currency") or ""),
         "title": title,
         "artist": str(tralbum.get("artist") or item.get("artist") or ""),
-        "url": str(tralbum.get("url") or item.get("track_url") or item.get("url") or ""),
+        "url": url,
     }
 
 
@@ -192,7 +199,10 @@ def _track_url_from_album(tralbum: dict, page_url: str, track: str) -> str | Non
     if not link:
         return None
     p = urlparse(page_url)
-    return f"{p.scheme}://{p.netloc}{link}" if link.startswith("/") else link
+    url = f"{p.scheme}://{p.netloc}{link}" if link.startswith("/") and not link.startswith("//") \
+        else link
+    # Page data decides this URL: only ever follow it to Bandcamp itself.
+    return url if is_bandcamp_url(url) else None
 
 
 def resolve_item(item: dict, fetch=_fetch) -> dict:
@@ -290,6 +300,9 @@ def helper_html(name: str, items: list, failed: list) -> str:
     buy dialog in the user's own browser, where its cart lives) + the cart link."""
     e = html.escape
     rows = []
+    # Page data decides each item's URL: never let a javascript: / data: one
+    # become a clickable link on a page served from the app's own origin.
+    items = [it for it in items if urlparse(str(it.get("url") or "")).scheme in ("http", "https")]
     for it in items:
         price = it.get("unit_price")
         ptxt = (f"{price:g} {e(it.get('currency') or '')}".strip() + ("+" if it.get("nyp") else "")) \

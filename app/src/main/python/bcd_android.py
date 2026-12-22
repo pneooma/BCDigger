@@ -125,6 +125,9 @@ def _load_locked():
             open_folder=lambda p: bool(_Native.openFolder(p)),
             copy_text=lambda t: bool(_Native.copyText(t)),
             media_scan=lambda p: _Native.scanFile(p),
+            # session.json / secrets.json are sealed with an Android Keystore key
+            seal=lambda t: _Native.seal(t),
+            unseal=lambda b: _Native.unseal(b),
         )
     return _entry
 
@@ -153,6 +156,12 @@ def start(port=8777):
         _bound = bound
         print("[bcd_android] backend on port", bound, file=sys.stderr)
         return bound
+
+
+def web_cookie():
+    """The per-launch API secret as a cookie string for the WebView (switches the
+    server to strict mode: GET / stops handing it out). See SECURITY-CONTRACT.md."""
+    return _load().web_cookie()
 
 
 def set_session(cookie_header):

@@ -14,11 +14,14 @@ Standard library only.
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import unicodedata
 import socket
 import subprocess
@@ -111,6 +114,67 @@ _SERVER_PORT: int | None = None
 # Hostnames the local server answers to. Anything else in the Host header is
 # refused (DNS-rebinding protection: evil.example resolving to 127.0.0.1).
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# --------------------------------------------------------------------------- #
+# Per-launch API secret (see SECURITY-CONTRACT.md)
+# --------------------------------------------------------------------------- #
+# 127.0.0.1:<port> is reachable by every app on the phone and every page in the
+# phone's browser, so the Origin / Host checks alone can't tell the app's own
+# WebView from another local app (which sends no Origin at all). Every /api/
+# request must therefore carry this random, per-launch secret: as the HttpOnly
+# SameSite=Strict cookie TOKEN_COOKIE (what the WebView sends automatically) or
+# as the TOKEN_HEADER header (native callers).
+#
+# How the WebView gets it:
+#  * strict mode (Android shell sets it itself): the shell reads web_token() /
+#    token_cookie() through Chaquopy and puts the cookie into the WebView's
+#    CookieManager (or loads /?k=<token>, which sets the cookie and redirects).
+#    GET / never hands the cookie out, so other apps can't obtain it.
+#  * legacy mode (default; desktop and older Android shells): GET / sets the
+#    cookie for a same-origin / direct navigation. That stops browser pages
+#    (CSRF, DNS rebinding) but not another local app, which can GET / itself.
+API_TOKEN = secrets.token_urlsafe(32)
+TOKEN_COOKIE = "bcd_k"
+TOKEN_HEADER = "X-BCD-Token"
+_TOKEN_STRICT = os.environ.get("BCD_TOKEN_STRICT", "") == "1"
+# Served to the user's external browser (desktop cart fallback), which never has
+# the app's cookie; guarded by its own unguessable one-time-ish token instead.
+_TOKEN_EXEMPT = frozenset({"/api/cart/bandcamp/page"})
+
+
+def web_token(strict: bool = True) -> str:
+    """The per-launch API secret, for the native shell to hand to its WebView.
+    `strict=True` (the default) also stops GET / from issuing the cookie: call
+    it only from a shell that injects the cookie itself (see token_cookie())."""
+    global _TOKEN_STRICT
+    if strict:
+        _TOKEN_STRICT = True
+    return API_TOKEN
+
+
+def token_cookie() -> str:
+    """The cookie string for CookieManager.setCookie("http://127.0.0.1:<port>", ...)
+    (or a Set-Cookie header value)."""
+    return f"{TOKEN_COOKIE}={API_TOKEN}; Path=/; HttpOnly; SameSite=Strict"
+
+
+def _token_matches(candidate) -> bool:
+    if not isinstance(candidate, str) or not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8", "replace"),
+                               API_TOKEN.encode("ascii"))
+
+
+def _cookie_value(header: str, name: str) -> list:
+    """Every value of cookie `name` in a Cookie header (a stale cookie from an
+    earlier launch may sit next to the current one)."""
+    out = []
+    for part in (header or "").split(";"):
+        k, sep, v = part.strip().partition("=")
+        if sep and k.strip() == name:
+            out.append(v.strip().strip('"'))
+    return out
+
+
 # Upper bound on a POST body (JSON from the UI is a few KB at most).
 MAX_BODY = 2 * 1024 * 1024
 # Upper bound on a proxied audio preview (mp3-128 previews are a few MB).
@@ -145,9 +209,10 @@ def _host_allowed(url: str) -> bool:
             or host == "bcbits.com" or host.endswith(".bcbits.com"))
 
 
-class _BandcampOnlyRedirect(urllib.request.HTTPRedirectHandler):
+class _BandcampOnlyRedirect(bot.SafeRedirectHandler):
     """Follow redirects only to Bandcamp/bcbits hosts, so an upstream (or open)
-    redirect can't turn the stream proxy into an SSRF into the local network."""
+    redirect can't turn the stream proxy into an SSRF into the local network.
+    (The base class drops the session cookie on any non-https hop.)"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _host_allowed(newurl):
@@ -573,13 +638,45 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 60
 
     def log_message(self, fmt, *args):  # noqa: A003
-        sys.stderr.write("  %s\n" % (fmt % args))
+        # stderr ends up in logcat on Android: never log the bootstrap secret
+        # (/?k=...) or a cart helper-page token.
+        sys.stderr.write("  %s\n" % _redact(fmt % args))
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    # -- API secret ------------------------------------------------------------ #
+    def _token_ok(self) -> bool:
+        """True if the request carries the per-launch API secret (cookie or header)."""
+        if _token_matches((self.headers.get(TOKEN_HEADER) or "").strip()):
+            return True
+        return any(_token_matches(v) for v in
+                   _cookie_value(self.headers.get("Cookie") or "", TOKEN_COOKIE))
+
+    def _deny_unauthorized(self) -> None:
+        # "reauth": the UI may fetch / once to pick the cookie up again (legacy
+        # mode) and retry. Unauthenticated keep-alive sockets aren't kept around.
+        self.close_connection = True
+        self._json({"ok": False, "error": "unauthorized", "reauth": True}, 401)
+
+    def _may_issue_cookie(self) -> bool:
+        """Legacy mode only: hand the cookie to a direct or same-origin load of
+        the page. Never to a cross-site / same-site (another localhost port)
+        request, nor to a foreign Origin (the Host header is checked already)."""
+        if _TOKEN_STRICT:
+            return False
+        site = self.headers.get("Sec-Fetch-Site")
+        if site and site not in ("none", "same-origin"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and not (origin != "null" and self._is_local_url(origin)):
+            return False
+        return True
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         if self.close_connection and self.request_version == "HTTP/1.1":
             self.send_header("Connection", "close")   # tell the client too
         self.end_headers()
@@ -658,10 +755,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "forbidden host"}, 403)
         # Fetch the full upstream body first; only start the response once we
         # have all the bytes so we never send a partial/chunked stream.
+        url = bot.secure_url(url)   # never send anything over plain http
         try:
             headers = {"User-Agent": bot.USER_AGENT}
             cookie = BROWSER.cookie_header
-            if cookie:
+            # The session cookie only ever goes to Bandcamp itself over https,
+            # never to the bcbits CDN (signed URLs need no cookie).
+            if cookie and bot.cookie_host_ok(url):
                 headers["Cookie"] = cookie
             # The opener follows the bandcamp stream_redirect 302 -> bcbits,
             # but refuses redirects to any non-Bandcamp host (SSRF guard).
@@ -714,6 +814,9 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         if path.startswith("/api/") and not self._same_origin_ok():
             return self._json({"ok": False, "error": "cross-origin blocked"}, 403)
+        if (path.startswith("/api/") and path not in _TOKEN_EXEMPT
+                and not self._token_ok()):
+            return self._deny_unauthorized()
         try:
             return self._route_get(path, q)
         except Exception as e:  # noqa: BLE001 — last-resort: never drop the socket
@@ -727,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route_get(self, path: str, q: dict):
         if path in ("/", "/index.html"):
-            return self._serve_file("index.html", "text/html; charset=utf-8")
+            return self._serve_index(q)
         if path == "/api/version":
             return self._json(_version_info())
         if path == "/api/free_check":
@@ -873,7 +976,12 @@ class Handler(BaseHTTPRequestHandler):
             page = bccart.helper_page(_qstr(q, "t", maxlen=64))
             if page is None:
                 return self._json({"ok": False, "error": "expired"}, 404)
-            return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            # Same origin as the API: the page may run its inline onclick, but
+            # can't fetch / post / frame anything (defence in depth).
+            return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
+                              {"Content-Security-Policy": _HELPER_CSP,
+                               "Referrer-Policy": "no-referrer",
+                               "X-Content-Type-Options": "nosniff"})
         if path.startswith("/api/"):
             return self._json({"ok": False, "error": "not found"}, 404)
         safe = os.path.normpath(path.lstrip("/"))
@@ -892,6 +1000,15 @@ class Handler(BaseHTTPRequestHandler):
         if not (self._same_origin_ok() and self._post_origin_ok()):
             self.close_connection = True
             return self._json({"ok": False, "error": "cross-origin blocked"}, 403)
+        if not self._token_ok():
+            return self._deny_unauthorized()
+        # JSON only: a browser can't send application/json cross-origin without
+        # a CORS preflight (which this server never answers), so no HTML form /
+        # text/plain "simple request" can reach a handler.
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self.close_connection = True
+            return self._json({"ok": False, "error": "Content-Type must be application/json"}, 415)
         # Body-size cap: read (at most MAX_BODY bytes) once, up front.
         raw_len = self.headers.get("Content-Length")
         try:
@@ -1998,7 +2115,31 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "exclusions": cur})
 
     # -- static ------------------------------------------------------------- #
-    def _serve_file(self, rel: str, ctype: str) -> None:
+    def _serve_index(self, q: dict) -> None:
+        """The app page. Bootstrap: /?k=<API_TOKEN> sets the cookie and redirects to
+        / (so the secret never stays in the URL / history); in legacy mode a
+        direct or same-origin load also gets the cookie."""
+        k = _qstr(q, "k", maxlen=128)
+        if k:
+            if not _token_matches(k):
+                self.close_connection = True
+                return self._send(403, b"forbidden", "text/plain")
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.send_header("Set-Cookie", token_cookie())
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        extra = {"Content-Security-Policy": _index_csp(),
+                 "X-Content-Type-Options": "nosniff",
+                 "Referrer-Policy": "same-origin"}
+        if self._may_issue_cookie():
+            extra["Set-Cookie"] = token_cookie()
+        return self._serve_file("index.html", "text/html; charset=utf-8", extra)
+
+    def _serve_file(self, rel: str, ctype: str, extra: dict | None = None) -> None:
         root = os.path.realpath(WEB_DIR)
         try:
             full = os.path.realpath(os.path.join(root, rel))
@@ -2019,6 +2160,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(304)
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-cache")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             return None
         use_gz = gz is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
@@ -2034,6 +2177,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         if use_gz:
             self.send_header("Content-Encoding", "gzip")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(payload)
         return None
@@ -2308,6 +2453,59 @@ def _static_entry(full: str, ctype: str):
         with _STATIC_LOCK:
             _STATIC_CACHE[full] = (sig, etag, body, gz)
     return etag, body, gz
+
+
+_REDACT_RE = re.compile(r"([?&](?:k|t)=)[^&\s\"]+")
+
+
+def _redact(line: str) -> str:
+    """Mask query secrets (?k= bootstrap token, ?t= helper-page token) in a log line."""
+    return _REDACT_RE.sub(r"\1***", line)
+
+
+# The helper page (bccart.helper_html): inline styles + its inline onclick only;
+# no network access from it at all.
+_HELPER_CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+               "img-src 'none'; connect-src 'none'; form-action 'none'; "
+               "frame-ancestors 'none'; base-uri 'none'")
+_INLINE_SCRIPT_RE = re.compile(rb"<script>(.*?)</script>", re.S)
+_CSP_CACHE: dict = {}
+
+
+def _index_csp() -> str:
+    """Content-Security-Policy for index.html: scripts only from the app itself
+    (+ the exact inline <script>s in index.html, by hash), so injected markup can
+    never run script even if an escaping bug slips into app.js. Network access
+    is limited to the app's own origin; artwork / previews may come from any
+    https (or legacy http) host. 'unsafe-eval' is kept for the desktop
+    pywebview bridge."""
+    full = os.path.join(WEB_DIR, "index.html")
+    try:
+        st = os.stat(full)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    hit = _CSP_CACHE.get("index")
+    if hit and hit[0] == sig:
+        return hit[1]
+    hashes = []
+    try:
+        with open(full, "rb") as f:
+            for m in _INLINE_SCRIPT_RE.finditer(f.read()):
+                digest = base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode()
+                hashes.append(f"'sha256-{digest}'")
+    except OSError:
+        pass
+    csp = ("default-src 'self'; "
+           f"script-src 'self' 'unsafe-eval' {' '.join(hashes)}".rstrip() + "; "
+           "style-src 'self' 'unsafe-inline'; "
+           "img-src 'self' data: blob: https: http:; "
+           "media-src 'self' blob: https: http:; "
+           "connect-src 'self'; font-src 'self' data:; "
+           "object-src 'none'; base-uri 'none'; form-action 'none'; "
+           "frame-src 'none'; frame-ancestors 'none'")
+    _CSP_CACHE["index"] = (sig, csp)
+    return csp
 
 
 def _guess_type(path: str) -> str:

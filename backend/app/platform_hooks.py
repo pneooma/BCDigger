@@ -120,8 +120,61 @@ def _copy_text_default(text: str) -> bool:
         return False
 
 
+# At-rest sealing ------------------------------------------------------------ #
+# Android installs seal/unseal backed by an Android Keystore AES-GCM key
+# (NativeBridge.seal/unseal), so session.json and secrets.json hold ciphertext
+# that is useless off the device. Elsewhere (no hook) data is stored as before:
+# macOS keeps the inbox password in the Keychain and the files are 0600.
+SEALED_KEY = "sealed"
+
+
+def _seal_default(text: str):
+    return None          # no at-rest key on this platform: store as-is
+
+
+def _unseal_default(blob: str):
+    return None
+
+
+def seal_json(obj) -> str:
+    """Serialise `obj` for a file at rest: {"sealed": "<blob>"} when a sealing
+    hook is installed (and works), else the plain JSON."""
+    raw = json.dumps(obj)
+    try:
+        blob = _impl["seal"](raw)
+    except Exception as e:  # noqa: BLE001 — a broken hook must not lose the data
+        _log(f"seal failed: {type(e).__name__}")
+        blob = None
+    if blob:
+        return json.dumps({SEALED_KEY: str(blob)})
+    return raw
+
+
+def unseal_json(data):
+    """Inverse of seal_json for an already-parsed file. Returns (obj, was_sealed);
+    obj is None when a sealed blob can't be opened (wrong device / tampered)."""
+    if isinstance(data, dict) and set(data) == {SEALED_KEY} and isinstance(data[SEALED_KEY], str):
+        try:
+            raw = _impl["unseal"](data[SEALED_KEY])
+        except Exception as e:  # noqa: BLE001
+            _log(f"unseal failed: {type(e).__name__}")
+            raw = None
+        if not raw:
+            return None, True
+        try:
+            return json.loads(str(raw)), True
+        except ValueError:
+            return None, True
+    return data, False
+
+
+def sealing_available() -> bool:
+    return _impl["seal"] is not _seal_default
+
+
 # File-based secret store (non-macOS fallback) ------------------------------ #
 _SECRETS_LOCK = threading.Lock()
+_secrets_migrated = False
 
 
 def _secrets_path() -> str:
@@ -132,9 +185,16 @@ def _secrets_load() -> dict:
     try:
         with open(_secrets_path(), encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+    d, was_sealed = unseal_json(d)
+    if not isinstance(d, dict):
+        return {}
+    global _secrets_migrated
+    if not was_sealed and d and sealing_available() and not _secrets_migrated:
+        _secrets_migrated = True     # once per process, even if sealing fails
+        _secrets_save(d)             # migrate a plaintext store to the sealed form
+    return d
 
 
 def _secrets_save(d: dict) -> bool:
@@ -144,7 +204,7 @@ def _secrets_save(d: dict) -> bool:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(d, f)
+            f.write(seal_json(d))
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         return True
@@ -236,6 +296,8 @@ _DEFAULTS = {
     "secret_get": _secret_get_default,
     "secret_set": _secret_set_default,
     "secret_delete": _secret_delete_default,
+    "seal": _seal_default,
+    "unseal": _unseal_default,
 }
 _impl = dict(_DEFAULTS)
 

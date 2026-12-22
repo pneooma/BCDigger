@@ -76,3 +76,18 @@ def account() -> dict:
     if s and s.get("identity"):
         return s["identity"]
     return {"logged_in": False}
+
+
+def web_token() -> str:
+    """The per-launch API secret for the app's WebView (see SECURITY-CONTRACT.md).
+    Calling this switches the server to strict mode: GET / stops handing the
+    cookie out, so the shell MUST then put it into the WebView itself, e.g.
+    CookieManager.setCookie("http://127.0.0.1:<port>", web_cookie()) before the
+    first loadUrl, and again after any removeAllCookies()."""
+    return server.web_token(strict=True)
+
+
+def web_cookie() -> str:
+    """The cookie string to give CookieManager.setCookie (calls web_token())."""
+    server.web_token(strict=True)
+    return server.token_cookie()

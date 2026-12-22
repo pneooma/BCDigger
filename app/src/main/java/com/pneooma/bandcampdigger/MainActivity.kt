@@ -391,6 +391,9 @@ class MainActivity : ComponentActivity() {
             WebViewCompat.addDocumentStartJavaScript(web, JsBridge.SHIM, setOf(origin))
             shimOrigin = origin
         }
+        // The local API only answers requests carrying this launch's secret; hand it to
+        // OUR WebView as a cookie (never to other apps) before the first page load.
+        NativeBridge.installWebToken(origin)
         web.loadUrl(home)
     }
 

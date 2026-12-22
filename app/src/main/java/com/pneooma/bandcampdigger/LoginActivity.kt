@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -59,10 +60,25 @@ class LoginActivity : ComponentActivity() {
             val b = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             v.setPadding(b.left, b.top, b.right, b.bottom); ins
         }
-        web.settings.apply { javaScriptEnabled = true; domStorageEnabled = true }
+        web.settings.apply {
+            javaScriptEnabled = true; domStorageEnabled = true
+            allowFileAccess = false; allowContentAccess = false
+            setGeolocationEnabled(false)
+            setSupportMultipleWindows(false)
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-        web.webViewClient = WebViewClient()
+        web.webViewClient = object : WebViewClient() {
+            // The sign-in page stays on https Bandcamp: anything else (a link in
+            // the footer, a help page, an odd scheme) opens in the user's browser,
+            // so this chrome-less window can't be used to show some other site's
+            // "Bandcamp" login form.
+            override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
+                if (!req.isForMainFrame) return false
+                if (BandcampCartActivity.isBandcamp(req.url.toString())) return false
+                NativeBridge.openUrl(req.url.toString()); return true
+            }
+        }
         web.webChromeClient = WebChromeClient()
         web.loadUrl("https://bandcamp.com/login")
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {

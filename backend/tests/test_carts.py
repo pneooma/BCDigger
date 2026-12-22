@@ -203,7 +203,8 @@ class HttpTests(unittest.TestCase):
     def call(self, method, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         self.addCleanup(c.close)
-        hdr = {"Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/json"}
+        hdr = {"Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/json",
+               "Cookie": f"{server.TOKEN_COOKIE}={server.API_TOKEN}"}
         c.request(method, "/api/cart", body=json.dumps(body) if body is not None else None, headers=hdr)
         r = c.getresponse()
         return r.status, json.loads(r.read())

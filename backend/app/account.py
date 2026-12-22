@@ -10,9 +10,9 @@ stays logged in across launches.
 The session lives in a single 0600-permission file next to the app's other
 state — ``<SUPPORT_DIR>/session.json`` — never in digger.db and never in git.
 
-  FUTURE: Phase 1 uses a plain 0600 file rather than the macOS Keychain so the
-  build stays dependency-free (stdlib only). A later phase should migrate this
-  to the Keychain for at-rest protection of the session cookie.
+  On Android the file content is sealed with an Android Keystore key
+  (platform_hooks.seal_json); a plaintext file from an older version is
+  re-written sealed on first read. On macOS it is still a plain 0600 file.
 
 Standard library only (json, os, re, urllib).
 """
@@ -26,12 +26,15 @@ import urllib.request
 # Same SUPPORT_DIR as the backend (via platform_hooks, NOT `from server import` —
 # server imports this module, and importing server first made that cycle fail
 # silently on Android, leaving the server with no account module → "signed out").
+import platform_hooks
 from platform_hooks import support_dir as _support_dir
 SUPPORT_DIR = _support_dir()
 import bandcamp_bot as bot
 
 # The session file: cookie header + best-effort crumb + cached identity.
 SESSION_PATH = os.path.join(SUPPORT_DIR, "session.json")
+_cache = None          # (file signature, JSON) of the last unsealed session
+_migrated = False      # a plaintext session.json was re-written sealed (Android)
 
 # Bandcamp's logged-in auth signal. NOTE: "session" is set for ANONYMOUS
 # visitors too, so it can't prove a live login — only the httpOnly "identity"
@@ -168,6 +171,8 @@ def fetch_identity(cookie: str) -> dict:
     #     Grab that URL verbatim (preserves the zero-padded id + valid size spec).
     if not image_url:
         page_url = ident.get("url") or "https://bandcamp.com/"
+        if not _is_bandcamp(page_url):          # the request carries the session cookie
+            page_url = "https://bandcamp.com/"
         try:
             page = bot._get_text(page_url, cookie=cookie)
             for m in re.finditer(r'https://f4\.bcbits\.com/img/[\w\-]+_\d+\.(?:jpg|png)',
@@ -190,8 +195,10 @@ def _is_bandcamp(url: str) -> bool:
         host = (p.hostname or "").lower()
     except ValueError:
         return False
-    return p.scheme in ("http", "https") and (host == "bandcamp.com"
-                                              or host.endswith(".bandcamp.com"))
+    # https only: the session cookie must never travel in cleartext (Python's
+    # sockets don't go through Android's network security config).
+    return p.scheme == "https" and (host == "bandcamp.com"
+                                    or host.endswith(".bandcamp.com"))
 
 
 def fetch_crumbs(cookie: str, fan_url: str | None = None) -> dict:
@@ -296,7 +303,7 @@ def save_session(cookie_header: str, crumb: str | None, identity: dict) -> None:
     """
     os.makedirs(SUPPORT_DIR, exist_ok=True)
     payload = {"cookie": cookie_header, "crumb": crumb, "identity": identity}
-    data = json.dumps(payload, indent=2).encode("utf-8")
+    data = platform_hooks.seal_json(payload).encode("utf-8")
     # Write to a sibling temp file with the SAME owner-only 0600 bits, then
     # atomically rename into place: a crash mid-write leaves the old (or no)
     # session.json intact rather than a truncated, corrupt one.
@@ -318,12 +325,29 @@ def save_session(cookie_header: str, crumb: str | None, identity: dict) -> None:
 
 def load_session() -> dict | None:
     """Read SESSION_PATH and return its dict, or None if missing/corrupt."""
+    global _cache
     try:
         with open(SESSION_PATH, encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+            if _cache is not None and _cache[0] == sig:
+                return json.loads(_cache[1])      # sealed file unchanged: skip the Keystore
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    data, was_sealed = platform_hooks.unseal_json(data)
+    if not isinstance(data, dict):
+        return None
+    _cache = (sig, json.dumps(data)) if was_sealed else None
+    global _migrated
+    if (not was_sealed and data.get("cookie") and platform_hooks.sealing_available()
+            and not _migrated):
+        _migrated = True     # once per process, even if sealing turns out to fail
+        try:   # migrate a plaintext session written by an older version
+            save_session(data.get("cookie"), data.get("crumb"), data.get("identity") or {})
+        except OSError:
+            pass
+    return data
 
 
 def clear_session() -> None:

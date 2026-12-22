@@ -122,12 +122,58 @@ class RequestTests(unittest.TestCase):
             self.assertEqual(api._request(self.url), {"x": 2})
         self.assertEqual(m.call_count, 2)
 
-    def test_429_gives_up_after_max_tries(self):
+    def test_429_is_retried_once_then_gives_up(self):
+        # Hammering a throttled endpoint is how an app gets blocked: one retry
+        # after the shared cool-down, then give up (5xx still get MAX_TRIES).
         m = mock.Mock(side_effect=_http_error(429))
         with mock.patch("urllib.request.urlopen", m):
             out = api._request(self.url)
         self.assertIn("error", out)
+        self.assertTrue(out.get("throttled"))
+        self.assertEqual(m.call_count, 2)
+
+    def test_5xx_gives_up_after_max_tries(self):
+        m = mock.Mock(side_effect=_http_error(503))
+        with mock.patch("urllib.request.urlopen", m):
+            out = api._request(self.url)
+        self.assertIn("error", out)
         self.assertEqual(m.call_count, api.MAX_TRIES)
+
+    def test_429_in_background_is_not_retried(self):
+        import bandcamp_bot
+        m = mock.Mock(side_effect=_http_error(429))
+        with mock.patch("urllib.request.urlopen", m), bandcamp_bot.background():
+            out = api._request(self.url)
+        self.assertIn("error", out)
+        self.assertEqual(m.call_count, 1)
+
+    def test_post_cache_is_opt_in_and_keyed_by_payload(self):
+        m = mock.Mock(side_effect=lambda *a, **k: FakeResp(b'{"v": 1}'))
+        with mock.patch("urllib.request.urlopen", m):
+            api._request(self.url + "/p", method="POST", payload={"a": 1})
+            api._request(self.url + "/p", method="POST", payload={"a": 1})
+            self.assertEqual(m.call_count, 2)               # not cached by default
+            api._request(self.url + "/q", method="POST", payload={"a": 1}, cache_ttl=60)
+            api._request(self.url + "/q", method="POST", payload={"a": 1}, cache_ttl=60)
+            self.assertEqual(m.call_count, 3)               # cached
+            api._request(self.url + "/q", method="POST", payload={"a": 2}, cache_ttl=60)
+            self.assertEqual(m.call_count, 4)               # other payload: other entry
+            api.drop_cached(self.url + "/q")
+            api._request(self.url + "/q", method="POST", payload={"a": 1}, cache_ttl=60)
+            self.assertEqual(m.call_count, 5)
+
+    def test_background_refusal_returns_error_without_request(self):
+        import bandcamp_bot
+
+        class Refuse:
+            def acquire(self):
+                raise bandcamp_bot.BackgroundPaused("budget")
+        m = mock.Mock()
+        with mock.patch.object(bandcamp_bot, "_LIMITER", Refuse()), \
+                mock.patch("urllib.request.urlopen", m):
+            out = api._request(self.url + "/bg")
+        self.assertTrue(out.get("paused"))
+        m.assert_not_called()
 
     def test_post_json_and_form_bodies(self):
         seen = []

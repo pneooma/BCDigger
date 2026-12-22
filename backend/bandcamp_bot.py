@@ -20,6 +20,7 @@ import email.utils
 import html
 import http.client
 import ipaddress
+import collections
 import json
 import re
 import socket
@@ -111,6 +112,26 @@ def secure_url(url: str) -> str:
     return url
 
 
+_RELEASE_PATH = re.compile(r"^/(album|track)/[^/]+/?$")
+
+
+def release_url_ok(url: str) -> bool:
+    """A release page we may READ: a Bandcamp host, or an artist's custom domain
+    (Bandcamp lets artists use their own, e.g. snazzytrax.com) serving an /album/ or
+    /track/ page and resolving only to public addresses (no SSRF into the phone or
+    the LAN). The session cookie still only ever goes to Bandcamp (cookie_host_ok)."""
+    try:
+        p = urlparse(url or "")
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or not host or len(url) > 2048:
+        return False
+    if _host_in(host):
+        return True
+    return bool(_RELEASE_PATH.match(p.path or "")) and _resolves_public(host)
+
+
 def cookie_host_ok(url: str) -> bool:
     """May the Bandcamp session cookie be sent to `url`? Only https to Bandcamp."""
     try:
@@ -161,7 +182,83 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 
-urllib.request.install_opener(urllib.request.build_opener(SafeRedirectHandler))
+class NetMeter(urllib.request.BaseHandler):
+    """Counts every outgoing request (all openers add one) so the app's traffic to
+    Bandcamp can be inspected: /api/debug/net. Cheap: one deque append per request.
+    Each entry: (time, kind, host class, path pattern, background?, app context)."""
+    handler_order = 100
+    log = collections.deque(maxlen=20000)
+    started = time.time()
+    _lock = threading.Lock()
+    _NUM = re.compile(r"\d{3,}")
+
+    @classmethod
+    def _shape(cls, url):
+        try:
+            p = urlparse(url)
+        except ValueError:
+            return "?", "?"
+        host = (p.hostname or "").lower()
+        if host in ("bandcamp.com", "www.bandcamp.com"):
+            hc = "bandcamp.com"
+        elif host.endswith(".bandcamp.com"):
+            hc = "<artist>.bandcamp.com"
+        elif host.endswith("bcbits.com"):
+            hc = "bcbits (cdn)"
+        else:
+            hc = host or "?"
+        path = cls._NUM.sub("#", p.path or "/")
+        for seg in ("/album/", "/track/"):
+            if seg in path:
+                path = path.split(seg)[0] + seg + "*"
+        if hc == "bcbits (cdn)":
+            path = "/stream/*" if "/stream" in path else ("/img/*" if "/img" in path else path)
+        return hc, path
+
+    def _rec(self, req):
+        hc, path = self._shape(req.full_url)
+        ctx = getattr(_PRIO, "ctx", None) or threading.current_thread().name
+        with self._lock:
+            self.log.append((time.time(), req.get_method(), hc, path, getattr(_PRIO, "bg", 0) > 0, ctx))
+        return req
+
+    http_request = https_request = _rec
+
+
+def net_context(ctx):
+    """Tag this thread's outgoing requests with what caused them (e.g. the API path
+    being served), for NetMeter."""
+    _PRIO.ctx = ctx
+
+
+def net_summary(window_s: float = 600.0) -> dict:
+    """What the app has been asking Bandcamp for (see NetMeter)."""
+    now = time.time()
+    with NetMeter._lock:
+        rows = list(NetMeter.log)
+    recent = [r for r in rows if now - r[0] <= window_s]
+
+    def top(items, n=40):
+        c = collections.Counter(items)
+        return [[k, v] for k, v in c.most_common(n)]
+    per_min = collections.Counter(int((now - r[0]) // 60) for r in recent)
+    return {
+        "since_s": round(now - NetMeter.started), "total": len(rows), "window_s": window_s,
+        "window_total": len(recent),
+        "per_minute": [per_min.get(i, 0) for i in range(int(window_s // 60))],
+        "by_endpoint": top(f"{r[1]} {r[2]}{r[3]}" for r in recent),
+        "by_cause": top(r[5] for r in recent),
+        "by_cause_and_endpoint": top((f"{r[5]}  ->  {r[2]}{r[3]}" for r in recent), 60),
+        "by_host": top(r[2] for r in recent),
+        "background": sum(1 for r in recent if r[4]),
+        # the shared limiter: background budget used / pauses / 429 + 403 counts
+        "limiter": _LIMITER.stats() if hasattr(_LIMITER, "stats") else {},
+        "last": [[round(r[0] - now, 1), f"{r[1]} {r[2]}{r[3]}", r[5]] for r in recent[-40:]],
+    }
+
+
+NET_METER = NetMeter()
+urllib.request.install_opener(urllib.request.build_opener(SafeRedirectHandler, NET_METER))
 
 
 def _headers(cookie: str | None = None, extra: dict | None = None) -> dict:
@@ -173,64 +270,162 @@ def _headers(cookie: str | None = None, extra: dict | None = None) -> dict:
     return h
 
 
+class BackgroundPaused(RuntimeError):
+    """A background (bulk / prefetch) request was refused: the background budget
+    is spent or Bandcamp recently pushed back (429 / 403). Callers treat it like
+    any failed request — and must NOT cache the empty result."""
+
+
+# Background budgets (requests made inside ``background()``): price checks for
+# visible rows and Free Finds prefetch. Past either, background work pauses until
+# the window frees up; the user's own (foreground) requests are never refused.
+BG_PER_MIN = 30
+BG_PER_HOUR = 300
+# Every request (fg + bg) in a sliding minute: past this, requests wait.
+ALL_PER_MIN = 90
+FG_COOL_CAP = 60.0      # a 429 pauses the user's requests at most this long
+BG_COOL_CAP = 900.0     # ...and background work up to 15 min (Retry-After honoured)
+
+
 class _RateLimiter:
     """Min-interval throttle shared by ALL of the app's Bandcamp traffic (api.py uses
     this same instance). Thread-safe.
 
-    Two refinements keep what the user just tapped responsive when Bandcamp starts
-    throttling (HTTP 429), which bulk price checks easily trigger:
+    Refinements that keep the app polite and what the user just tapped responsive:
 
     * Shared cool-down — a 429 on any thread pauses every thread (Retry-After, else
       2 s doubling to 60 s on consecutive 429s; reset by the next success), instead
-      of each thread retrying on its own and prolonging the block.
-    * Priority — requests made inside ``background()`` (bulk price checks) go at half
-      the rate and step aside for ~1 s whenever a foreground request ran recently.
+      of each thread retrying on its own and prolonging the block. Background work
+      stays paused longer (Retry-After honoured up to 15 min).
+    * Blocks — a 403 from Bandcamp (not a CDN stream URL) may be a soft block: it
+      pauses background work (2 min, doubling to 30 min while they keep coming).
+    * Priority — requests made inside ``background()`` (bulk price checks, prefetch)
+      go at half the rate and step aside for ~1 s whenever a foreground request ran
+      recently.
+    * Budgets — background requests are capped per minute and per hour
+      (BackgroundPaused once spent); all requests share a per-minute cap.
     """
-    def __init__(self, rate: float = 2.0):
+    def __init__(self, rate: float = 2.0, bg_per_min: int = BG_PER_MIN,
+                 bg_per_hour: int = BG_PER_HOUR, all_per_min: int = ALL_PER_MIN):
         self.min_interval = 1.0 / rate if rate > 0 else 0.0
+        self.bg_per_min, self.bg_per_hour, self.all_per_min = bg_per_min, bg_per_hour, all_per_min
         self._next_allowed = 0.0
         self._lock = threading.Lock()
         self._cool_until = 0.0
+        self._bg_pause_until = 0.0
         self._strikes = 0
+        self._blocks = 0
         self._last_fg = -1e9
+        self._bg_times: collections.deque = collections.deque()    # last hour of bg grants
+        self._all_times: collections.deque = collections.deque()   # last minute of all grants
+        self.counts: collections.Counter = collections.Counter()
+
+    def _trim(self, now: float) -> None:
+        while self._bg_times and now - self._bg_times[0] >= 3600:
+            self._bg_times.popleft()
+        while self._all_times and now - self._all_times[0] >= 60:
+            self._all_times.popleft()
+
+    def _bg_minute(self, now: float) -> int:
+        n = 0
+        for t in reversed(self._bg_times):
+            if now - t >= 60:
+                break
+            n += 1
+        return n
+
+    def bg_wait(self) -> float:
+        """Seconds until a background request could be granted (0 = now)."""
+        with self._lock:
+            now = time.monotonic()
+            self._trim(now)
+            return max(0.0, self._bg_gate(now) - now)
+
+    def _bg_gate(self, now: float) -> float:
+        gate = max(self._bg_pause_until, self._cool_until)
+        if self.bg_per_hour and len(self._bg_times) >= self.bg_per_hour:
+            gate = max(gate, self._bg_times[0] + 3600)
+        if self.bg_per_min and self._bg_minute(now) >= self.bg_per_min:
+            recent = [t for t in self._bg_times if now - t < 60]
+            gate = max(gate, recent[0] + 60)
+        return gate
 
     def acquire(self) -> None:
-        if self.min_interval <= 0:
-            return
         bg = getattr(_PRIO, "bg", 0) > 0
         while True:
             with self._lock:
                 now = time.monotonic()
+                self._trim(now)
+                if bg and self._bg_gate(now) > now:
+                    self.counts["bg_refused"] += 1
+                    raise BackgroundPaused(
+                        f"background requests paused for {self._bg_gate(now) - now:.0f}s")
                 gate = max(self._next_allowed, self._cool_until)
+                if self.all_per_min and len(self._all_times) >= self.all_per_min:
+                    gate = max(gate, self._all_times[0] + 60)
                 if bg:
                     gate = max(gate, self._last_fg + 1.0)   # let the user's request go first
                 if gate <= now:
                     self._next_allowed = now + self.min_interval * (2 if bg else 1)
-                    if not bg:
+                    self._all_times.append(now)
+                    if bg:
+                        self._bg_times.append(now)
+                        self.counts["bg"] += 1
+                    else:
                         self._last_fg = now
+                        self.counts["fg"] += 1
                     return
                 wait = gate - now
             time.sleep(min(wait, 0.5))   # re-check: a cool-down or fg request may move the gate
 
     def note_throttle(self, retry_after=None) -> None:
-        """A 429 from Bandcamp: pause everyone."""
+        """A 429 from Bandcamp: pause everyone (background work longer)."""
         with self._lock:
             self._strikes += 1
-            delay = min(60.0, 2.0 * (2 ** (self._strikes - 1)))
+            self.counts["http_429"] += 1
+            delay = 2.0 * (2 ** (self._strikes - 1))
+            ra = None
             try:
-                if retry_after:
-                    delay = min(60.0, max(delay, float(retry_after)))
+                ra = float(retry_after) if retry_after else None
             except (TypeError, ValueError):
-                pass
-            self._cool_until = max(self._cool_until, time.monotonic() + delay)
+                ra = None
+            now = time.monotonic()
+            fg = min(FG_COOL_CAP, max(delay, ra or 0))
+            self._cool_until = max(self._cool_until, now + fg)
+            bgp = min(BG_COOL_CAP, max(60.0, 4 * delay, ra or 0))
+            self._bg_pause_until = max(self._bg_pause_until, now + bgp)
+
+    def note_block(self) -> None:
+        """A 403 from Bandcamp itself: maybe a soft block — pause background work
+        (2 min, doubling to 30 min); the user's own requests carry on."""
+        with self._lock:
+            self._blocks += 1
+            self.counts["http_403"] += 1
+            pause = min(1800.0, 120.0 * (2 ** (self._blocks - 1)))
+            self._bg_pause_until = max(self._bg_pause_until, time.monotonic() + pause)
 
     def note_ok(self) -> None:
-        if self._strikes:
+        if self._strikes or self._blocks:
             with self._lock:
                 self._strikes = 0
+                self._blocks = 0
+
+    def stats(self) -> dict:
+        with self._lock:
+            now = time.monotonic()
+            self._trim(now)
+            return {
+                "bg_last_min": self._bg_minute(now), "bg_last_hour": len(self._bg_times),
+                "bg_per_min": self.bg_per_min, "bg_per_hour": self.bg_per_hour,
+                "all_last_min": len(self._all_times), "all_per_min": self.all_per_min,
+                "cooldown_s": round(max(0.0, self._cool_until - now), 1),
+                "bg_paused_s": round(max(0.0, self._bg_gate(now) - now), 1),
+                "strikes_429": self._strikes, "strikes_403": self._blocks,
+                "counts": dict(self.counts),
+            }
 
 
-_PRIO = threading.local()   # per-thread nesting depth of background()
+_PRIO = threading.local()   # per-thread nesting depth of background() + NetMeter cause
 
 
 @contextmanager
@@ -241,6 +436,35 @@ def background():
         yield
     finally:
         _PRIO.bg -= 1
+
+
+def carry_context(fn):
+    """Wrap `fn` so that, run on another thread (a ThreadPoolExecutor worker), it
+    keeps the caller's background() priority and NetMeter cause — a pool worker
+    otherwise starts at foreground priority with its own thread name."""
+    bg = getattr(_PRIO, "bg", 0)
+    ctx = getattr(_PRIO, "ctx", None)
+
+    def run(*a, **kw):
+        old_bg, old_ctx = getattr(_PRIO, "bg", 0), getattr(_PRIO, "ctx", None)
+        _PRIO.bg, _PRIO.ctx = bg, ctx
+        try:
+            return fn(*a, **kw)
+        finally:
+            _PRIO.bg, _PRIO.ctx = old_bg, old_ctx
+    return run
+
+
+def is_bandcamp_block(e) -> bool:
+    """A 403 from Bandcamp's own pages / API (a signed CDN stream URL that went
+    stale also answers 403 — that is not a block)."""
+    try:
+        if getattr(e, "code", None) != 403:
+            return False
+        host = (urlparse(getattr(e, "url", "") or getattr(e, "filename", "") or "").hostname or "").lower()
+        return not host.endswith("bcbits.com")
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _retry_after(e) -> "str | None":
@@ -274,10 +498,14 @@ _TRANSIENT = (urllib.error.URLError, TimeoutError, ConnectionError,
 
 
 def _fetch(make_request, read, timeout: int):
-    """Rate-limited urlopen with retries: up to MAX_HTTP_TRIES attempts on 429 /
-    5xx (a 429 also pauses all Bandcamp traffic) and on transient network errors.
+    """Rate-limited urlopen with retries: up to MAX_HTTP_TRIES attempts on 5xx and
+    on transient network errors. A 429 pauses all Bandcamp traffic and is retried
+    at most once (after the shared cool-down), and never for background work —
+    hammering a throttled endpoint is how an app gets blocked. A 403 from Bandcamp
+    pauses background work (see _RateLimiter.note_block).
     `make_request()` builds a fresh Request per attempt; `read(resp)` turns the
     response into the return value. Anything else, or the last failure, raises."""
+    throttled = 0
     for attempt in range(MAX_HTTP_TRIES):
         _LIMITER.acquire()
         req = make_request()
@@ -288,7 +516,12 @@ def _fetch(make_request, read, timeout: int):
             return out
         except urllib.error.HTTPError as e:
             if e.code == 429:
+                throttled += 1
                 _LIMITER.note_throttle(_retry_after(e))
+                if throttled >= 2 or getattr(_PRIO, "bg", 0) > 0:
+                    raise
+            elif is_bandcamp_block(e):
+                _LIMITER.note_block()
             if (e.code == 429 or 500 <= e.code < 600) and attempt < MAX_HTTP_TRIES - 1:
                 _backoff(attempt, e)
                 continue
@@ -412,6 +645,11 @@ def album_tracks(url: str, cookie: str | None = None) -> dict:
             "url": (re.match(r"https?://[^/]+", url).group(0) + t["title_link"])
                    if t.get("title_link") and re.match(r"https?://[^/]+", url) else None,
         })
+    # The same page carries the price: /api/tracks fills the /api/free_check cache.
+    try:
+        out["free_status"] = free_status_from_page(page, url)
+    except Exception:  # noqa: BLE001
+        pass
     out["ok"] = True
     return out
 
@@ -795,11 +1033,25 @@ def _release_free_status(url: str, cookie: str | None = None) -> dict:
     "" if unknown. Used to filter free-vs-paid for text-search results
     (bcsearch carries no price). One GET.
     """
+    try:
+        page = _get_text(url, cookie=cookie)
+    except BackgroundPaused as e:
+        out = free_status_from_page("")
+        out["paused"] = str(e)
+        return out
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] free_status failed for {url}: {e}", file=sys.stderr)
+        return free_status_from_page("")
+    return free_status_from_page(page, url)
+
+
+def free_status_from_page(page: str, url: str = "") -> dict:
+    """The price status of a release page already fetched (see release_free_status);
+    album_tracks() reads the same page, so /api/tracks can fill the price cache too."""
     out = {"free": None, "price": None, "nyp": False, "currency": "", "n_tracks": None,
            "requires_email": None, "free_download_page": None, "tags": [], "year": None}
     try:
-        page = _get_text(url, cookie=cookie)
-        m = _TRALBUM_RE.search(page)
+        m = _TRALBUM_RE.search(page or "")
         if not m:
             return out
         j = json.loads(html.unescape(m.group(1)))

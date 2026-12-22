@@ -52,6 +52,11 @@ from dataclasses import asdict
 
 import bandcamp_bot as bot
 
+try:
+    import netcache   # persistent pools: a relaunch doesn't rescan a pack
+except Exception:  # noqa: BLE001 — degrade to memory-only pools
+    netcache = None
+
 # discover_web slices that work (VALIDATED Dec 2026: "rec", "pop", "hot" and
 # "bestselling" now return a DiscoverWebException).
 VALID_SLICES = ("top", "new", "rand")
@@ -89,7 +94,8 @@ DANCE_ALL = "dance-all"
 DEFAULT_PACK = DANCE_ALL
 ELECTRONIC_GENRE_ID = 10
 
-POOL_TTL = 30 * 60
+POOL_TTL = 12 * 3600     # a pack's pool (items + lane cursors) is reused this long,
+                         # across app restarts (persisted, see _save_pool)
 MAX_WORKERS = 3          # overlaps latency; the shared limiter caps the rate
 DEFAULT_BUDGET = 10      # discover requests per call (adaptive, see scan())
 MAX_BUDGET = 40
@@ -103,7 +109,31 @@ BACK_SLICE = "new"       # back-in-time lanes: newest -> oldest by release date
 MIN_FILL = 12            # a page with fewer fresh picks than this may spend...
 RESCUE_BUDGET = MAX_WORKERS   # ...one extra wave of requests before coming back short
 EMPTY_BUDGET = 20        # requests one call may spend rather than return an EMPTY page
-PREFETCH_WAVES = 3       # background waves queued after a page that left the pool thin
+PREFETCH_WAVES = 1       # background waves queued after a page that left the pool thin
+# Request caps (rate-limit safety). Measured before: opening Free Finds on a pack the
+# user had mostly heard made ~95 discover calls (10 client fills x up-to-20 each, plus
+# prefetch). Now one call may make at most OPEN_CAP (first page of a visit) / MORE_CAP
+# (any later page) discover requests, and a pool at most FG_WINDOW_MAX per
+# FG_WINDOW_S however many calls arrive; past that a page is served from what's there.
+OPEN_CAP = 12
+USER_DIG_MAX = 40   # floor for a user's request that would otherwise come back empty
+USER_MIN_FRESH = 5  # ...i.e. fewer fresh releases than this at hand
+FG_WINDOW_HARD = 120  # ...but never past this many requests per pool per FG_WINDOW_S (a runaway loop stays bounded)
+MORE_CAP = 6
+FG_WINDOW_S = 600
+FG_WINDOW_MAX = 36
+# Prefetch (background priority) only once the pack has been left alone for
+# PREFETCH_IDLE_S and nothing else talked to Bandcamp for PREFETCH_QUIET_S, and all
+# prefetches together make at most PREFETCH_PER_HOUR requests an hour.
+PREFETCH_IDLE_S = 45
+PREFETCH_QUIET_S = 20
+PREFETCH_MAX_WAIT_S = 15 * 60
+PREFETCH_PER_HOUR = 12
+# Persistence: the newest PERSIST_ITEMS items of a pool (unserved first) + cursors.
+PERSIST_ITEMS = 1000
+PERSIST_EVERY_S = 20
+_PREFETCH_LOG: collections.deque = collections.deque()   # times of prefetch requests
+_PREFETCH_LOCK = threading.Lock()
 
 
 def packs() -> list:
@@ -417,8 +447,20 @@ class Pool:
         self.prefetching = False
         self.fg_waiting = 0                              # foreground calls waiting: prefetch yields
         self.stats = {"requests": 0, "results": 0, "free_hits": 0, "errors": 0}
-        self.ts = time.time()
+        self.ts = time.time()                            # last scan
+        self.created = self.ts                           # POOL_TTL counts from here
+        self.last_fg = 0.0                               # last find() on this pool
+        self.fg_log: collections.deque = collections.deque()   # (time, requests) per find()
+        self.open_spent = 0                              # requests the current visit's opening made
+        self.saved_at = 0.0
+        self.save_timer = None
         self.lock = threading.RLock()
+
+    def fg_recent(self, now: float) -> int:
+        """Discover requests foreground calls made on this pool in FG_WINDOW_S."""
+        while self.fg_log and now - self.fg_log[0][0] > FG_WINDOW_S:
+            self.fg_log.popleft()
+        return sum(n for _, n in self.fg_log)
 
     def _go_back(self) -> None:
         if self.back_added or any(self.cursor.get(ln) is not None for ln in self.lanes):
@@ -505,10 +547,18 @@ def scan(pool: Pool, budget: int, want_new: int, fetch=None, cookie=None,
             if len(wave) == 1 or workers <= 1:
                 results = [_fetch_lane(pool, ln, fetch, cookie) for ln in wave]
             else:
-                with ThreadPoolExecutor(max_workers=len(wave)) as ex:
-                    results = list(ex.map(lambda ln: _fetch_lane(pool, ln, fetch, cookie), wave))
+                # carry_context: the workers keep this thread's background priority
+                # (prefetch) and NetMeter cause instead of running as foreground.
+                one = bot.carry_context(lambda ln: _fetch_lane(pool, ln, fetch, cookie))
+                with ThreadPoolExecutor(max_workers=len(wave),
+                                        thread_name_prefix="ff-scan") as ex:
+                    results = list(ex.map(one, wave))
             spent += len(wave)
+            paused = False
             for lane, data, err in results:
+                if isinstance(err, bot.BackgroundPaused):
+                    paused = True             # refused before reaching Bandcamp: no request,
+                    continue                  # no lane error — just stop this background scan
                 pool.stats["requests"] += 1
                 if err is not None or not isinstance(data, dict):
                     pool.stats["errors"] += 1
@@ -550,6 +600,9 @@ def scan(pool: Pool, budget: int, want_new: int, fetch=None, cookie=None,
                 pool.stats["free_hits"] += free
                 nc = data.get("cursor")
                 pool.cursor[lane] = nc if (res and nc and nc != pool.cursor.get(lane)) else None
+            if paused:
+                pool.stats["paused"] = pool.stats.get("paused", 0) + 1
+                break
         pool.ts = time.time()
     return added
 
@@ -558,26 +611,137 @@ _POOLS: collections.OrderedDict = collections.OrderedDict()   # LRU, <= MAX_POOL
 _POOLS_LOCK = threading.Lock()
 
 
+# --------------------------------------------------------------------------- #
+# Persistence: a pool (items + per-lane cursors) outlives the process for POOL_TTL
+# --------------------------------------------------------------------------- #
+def _persistable(key: str) -> bool:
+    return netcache is not None and not key.endswith("|1")    # surprise pools are one-offs
+
+
+def _pool_snapshot(pool: Pool) -> dict:
+    """JSON-able state of a pool (caller holds pool.lock). The served order is
+    per visit and not kept; items are capped at PERSIST_ITEMS (unserved first)."""
+    served = set(pool.order)
+    items = sorted(pool.items.values(),
+                   key=lambda it: (it["url"] in served, -(it.get("first_seen") or 0)))
+    lanes = list(pool.lanes)
+    return {
+        "v": 1, "key": pool.key, "slice": pool.slice, "geoname": pool.geoname,
+        "created": pool.created, "ts": pool.ts,
+        "lanes": [list(ln) for ln in lanes],
+        "cursor": [[list(ln), pool.cursor.get(ln)] for ln in lanes],
+        "yields": [[list(ln), f, n] for ln, (f, n) in pool.yields.items()],
+        "lane_slice": [[list(ln), sl] for ln, sl in pool.lane_slice.items()],
+        "back_added": pool.back_added,
+        "stats": dict(pool.stats),
+        "items": [dict(it) for it in items[:PERSIST_ITEMS]],
+    }
+
+
+def _pool_restore(d: dict, lanes_now: list):
+    """A Pool from a snapshot, or None if it doesn't fit (other lanes / version)."""
+    try:
+        if not isinstance(d, dict) or d.get("v") != 1:
+            return None
+        lanes = [tuple(ln) for ln in d["lanes"]]
+        base = [ln for ln in lanes if ln in set(map(tuple, lanes_now))]
+        if not base:
+            return None
+        p = Pool(d["key"], lanes, d["slice"], d.get("geoname"))
+        p.cursor = {tuple(ln): c for ln, c in d["cursor"]}
+        for ln in lanes:
+            p.cursor.setdefault(ln, "*")
+        p.yields = {tuple(ln): (int(f), int(n)) for ln, f, n in d.get("yields") or []}
+        p.lane_slice = {tuple(ln): sl for ln, sl in d.get("lane_slice") or []}
+        p.back_added = bool(d.get("back_added"))
+        p.stats.update({k: int(v) for k, v in (d.get("stats") or {}).items()
+                        if isinstance(v, (int, float))})
+        p.created = float(d.get("created") or time.time())
+        p.ts = float(d.get("ts") or p.created)
+        for it in d.get("items") or []:
+            if isinstance(it, dict) and it.get("url"):
+                it["lanes"] = list(it.get("lanes") or [])
+                it["genre_tags"] = list(it.get("genre_tags") or [])
+                p.items[it["url"]] = it
+        p.saved_at = time.time()
+        return p
+    except (KeyError, TypeError, ValueError) as e:
+        print(f"[!] freefinds: unreadable saved pool: {e!r}", file=sys.stderr)
+        return None
+
+
+def _save_pool(pool: Pool) -> None:
+    if not _persistable(pool.key):
+        return
+    with pool.lock:
+        snap = _pool_snapshot(pool)
+        pool.saved_at = time.time()
+    ttl = POOL_TTL - (time.time() - pool.created)
+    if ttl > 60:
+        netcache.put("ffpool:" + pool.key, snap, ttl)
+    else:
+        netcache.delete("ffpool:" + pool.key)
+
+
+def _schedule_save(pool: Pool) -> None:
+    """Persist soon: now if the last save is older than PERSIST_EVERY_S, else once
+    that interval is up (one pending timer per pool)."""
+    if not _persistable(pool.key):
+        return
+    wait = PERSIST_EVERY_S - (time.time() - pool.saved_at)
+    if wait <= 0:
+        _save_pool(pool)
+        return
+    with pool.lock:
+        if pool.save_timer is not None:
+            return
+
+        def fire():
+            pool.save_timer = None
+            try:
+                _save_pool(pool)
+            except Exception as e:  # noqa: BLE001 — best effort
+                print(f"[!] freefinds save: {e!r}", file=sys.stderr)
+        pool.save_timer = threading.Timer(wait, fire)
+        pool.save_timer.daemon = True
+        pool.save_timer.start()
+
+
 def get_pool(pack: str, slice_: str, geoname=None, deep=False, extra_tags=None,
-             refresh=False, surprise=False) -> Pool:
+             refresh=False, surprise=False, max_age=None) -> Pool:
+    """The pool for this pack/slice/..., from memory, else from disk (a pool saved
+    by an earlier run, younger than POOL_TTL), else a new empty one. `max_age`
+    (seconds) treats an older pool as stale even within POOL_TTL."""
     tags_key = ",".join(extra_tags or [])
     key = f"{pack}|{slice_}|{geoname or 0}|{int(deep)}|{tags_key}|{int(surprise)}"
+    ttl = min(POOL_TTL, max_age) if max_age else POOL_TTL
+    lanes = None
     with _POOLS_LOCK:
         p = _POOLS.get(key)
-        if p and not refresh and time.time() - p.ts < POOL_TTL:
+        now = time.time()
+        if p and not refresh and now - p.created < ttl:
             _POOLS.move_to_end(key)
             return p
         lanes = pack_lanes(pack, deep=deep, extra_tags=extra_tags,
                            rng=random if pack == DANCE_ALL else None)
         if surprise:
             random.shuffle(lanes)
-        p = Pool(key, lanes, slice_, geoname)
+        p = None
+        if not refresh and _persistable(key):
+            hit = netcache.get("ffpool:" + key)
+            if hit:
+                p = _pool_restore(hit, lanes)
+                if p is not None and now - p.created >= ttl:
+                    p = None
+        if p is None:
+            p = Pool(key, lanes, slice_, geoname)
+            if refresh and _persistable(key):
+                netcache.delete("ffpool:" + key)
         _POOLS[key] = p
         _POOLS.move_to_end(key)
         # drop stale pools, then the least recently used beyond the cap (every
         # distinct custom-tag search makes a pool of up to POOL_MAX_ITEMS items)
-        now = time.time()
-        for k in [k for k, v in _POOLS.items() if now - v.ts > POOL_TTL * 2]:
+        for k in [k for k, v in _POOLS.items() if now - v.created > POOL_TTL]:
             _POOLS.pop(k, None)
         while len(_POOLS) > MAX_POOLS:
             _POOLS.popitem(last=False)
@@ -589,7 +753,8 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
          geoname=None, deep=False, extra_tags=None, refresh=False, surprise=False,
          per_label: int = 2, owned=(), heard=(), excluded=None, verify: int = 0,
          verify_fn=None, fetch=None, cookie=None, now=None, session=None,
-         seen=(), hide=(), prefetch=False) -> dict:
+         seen=(), hide=(), prefetch=False, max_requests=None, max_age=None,
+         opening=None) -> dict:
     """Serve one page of free finds. Pages are stable: `offset` indexes the
     pool's served order, so 'more' never repeats an item. Returns the payload
     for /api/freefinds (see server).
@@ -606,7 +771,14 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
     A page may come back SHORT (even empty) while `more` is true: the next call
     keeps digging, and `cursor` points right after what was actually served, so
     nothing is skipped. With `prefetch`, a background thread (bandcamp_bot
-    background priority) digs a couple more waves after a page left the pool thin."""
+    background priority) digs one more wave once the pack has been left alone
+    (PREFETCH_IDLE_S), within a small hourly budget, if the page left the pool thin.
+
+    Request caps: the calls that open a visit (`opening`, default: the first call
+    of a new `session`) share OPEN_CAP discover requests; any later call makes at
+    most MORE_CAP (or `max_requests` when given); and a pool at most
+    FG_WINDOW_MAX per FG_WINDOW_S; `limited` in the result says a page came back
+    short because of a cap (the UI offers "Dig deeper" instead of auto-looping)."""
     if slice_ not in VALID_SLICES:
         slice_ = "rand" if surprise else "top"
     if surprise:
@@ -615,7 +787,7 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         bucket = "curated"
     if not extra_tags and isinstance(pack, str) and "," in pack:
         pack = normalize_pack(pack)       # several packs: one order-independent pool key
-    pool = get_pool(pack, slice_, geoname, deep, extra_tags, refresh, surprise)
+    pool = get_pool(pack, slice_, geoname, deep, extra_tags, refresh, surprise, max_age)
     t0, req0 = time.time(), pool.stats["requests"]
     hide = set(hide or ())
     seen = set(seen or ()) - hide
@@ -635,6 +807,19 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
     pool.lock.acquire()
     pool.fg_waiting -= 1
     try:
+        pool.last_fg = time.time()
+        # the first page of a visit may dig a bit more than any later one (a short
+        # page keeps the cursor in place, so offset 0 alone doesn't mean "opening")
+        new_visit = (session != pool.session) if session else offset == 0
+        if new_visit:
+            pool.open_spent = 0
+        if opening is None:
+            opening = new_visit
+        hard = (max_requests if max_requests is not None else
+                max(0, OPEN_CAP - pool.open_spent) if opening else MORE_CAP)
+        # this call's request allowance: the per-call cap, and what's left of the
+        # pool's sliding-window allowance (a runaway client loop can't dig on)
+        allow = max(0, min(hard, FG_WINDOW_MAX - pool.fg_recent(pool.last_fg)))
         pool.hidden, pool.seen = hide, seen
         if session and session != pool.session:
             pool.session = session
@@ -648,8 +833,9 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
             1 for u in pool.order if bucket == "all" or pool.served_bucket.get(u) == bucket)
         spent = 0
         if (pack == DANCE_ALL or "," in pack) and pool.stats["requests"] == 0 and not extra_tags:
-            spent = min(budget, 2 * MAX_WORKERS)
-            scan(pool, spent, 10**6, fetch=fetch, cookie=cookie)
+            spent = min(budget, 2 * MAX_WORKERS, allow)
+            if spent:
+                scan(pool, spent, 10**6, fetch=fetch, cookie=cookie)
         while need > 0 and not pool.exhausted():
             avail = sum(1 for it in eligible() if in_bucket(it) and it["url"] not in served
                         and it["url"] not in seen)
@@ -659,6 +845,12 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
             # and keep digging (bounded) rather than return an empty page.
             cap = (budget if avail >= min(need, MIN_FILL) else
                    budget + RESCUE_BUDGET if avail else max(budget + RESCUE_BUDGET, EMPTY_BUDGET))
+            # The caps exist to stop runaway/automatic digging. A request the USER made
+            # (open, load more, Dig deeper) must never come back empty: while fewer than
+            # USER_MIN_FRESH fresh releases are at hand, keep digging up to USER_DIG_MAX
+            # requests (~20 s at the shared 2 req/s pace) whatever the window says.
+            floor = min(USER_DIG_MAX, max(0, FG_WINDOW_HARD - pool.fg_recent(pool.last_fg) - spent))
+            cap = max(min(cap, allow), floor) if avail < USER_MIN_FRESH else min(cap, allow)
             if spent >= cap:
                 break
             step = min(cap - spent, max(MAX_WORKERS, math.ceil((need - avail) / 20)))
@@ -702,8 +894,19 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         exhausted = dry and not left
         thin = not dry and left_unseen < 2 * max_results
         back = pool.back_added
+        made = pool.stats["requests"] - req0
+        if made:
+            pool.fg_log.append((time.time(), made))
+            if opening:
+                pool.open_spent += made
+        # short because a cap stopped the dig (not because the pool ran out)
+        limited = (not exhausted and len(window) < max_results
+                   and (made >= allow or allow < hard))
+        throttled = allow < hard and made >= allow
     finally:
         pool.lock.release()
+    if made:
+        _schedule_save(pool)
     if prefetch and thin:
         _prefetch(pool, fetch, cookie)
 
@@ -720,7 +923,7 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         # spaces the requests); results are applied on this thread.
         if len(todo) > 1:
             with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(todo))) as ex:
-                statuses = list(ex.map(_verify, todo))
+                statuses = list(ex.map(bot.carry_context(_verify), todo))
         else:
             statuses = [_verify(it) for it in todo]
         for it, st in zip(todo, statuses):
@@ -738,7 +941,7 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
         "mass_upload_count": pool_by_bucket["mass_upload"],
         "curated_count": pool_by_bucket["curated"],
         "pool_size": len(pool.items), "exhausted": exhausted, "more": not exhausted,
-        "back_in_time": back,
+        "back_in_time": back, "limited": limited, "throttled": throttled,
         "oldest": min((it.get("release_date") or "9999")[:10] for it in page) if page else None,
         "stats": {**st, "requests_this_call": st["requests"] - req0,
                   "free_rate": round(st["free_hits"] / st["results"], 3) if st["results"] else None,
@@ -746,25 +949,64 @@ def find(pack: str = DEFAULT_PACK, slice_: str = "top", max_results: int = 60,
     }
 
 
+def _prefetch_budget(now: float) -> int:
+    """Prefetch requests still allowed this hour (all pools together)."""
+    with _PREFETCH_LOCK:
+        while _PREFETCH_LOG and now - _PREFETCH_LOG[0] > 3600:
+            _PREFETCH_LOG.popleft()
+        return max(0, PREFETCH_PER_HOUR - len(_PREFETCH_LOG))
+
+
 def _prefetch(pool: Pool, fetch=None, cookie=None) -> None:
-    """Dig a couple more waves in the background (bandcamp_bot.background():
-    the user's own requests go first) so the next page is ready. One prefetch
-    per pool at a time; it stops early when a foreground call is waiting."""
+    """Dig one more wave in the background (bandcamp_bot.background(): the user's
+    own requests go first, and the shared background budget applies) so the next
+    page is ready — but only once the pack has been left alone for PREFETCH_IDLE_S
+    and nothing talked to Bandcamp for PREFETCH_QUIET_S (a user still scrolling
+    gets the foreground path instead), within PREFETCH_PER_HOUR requests an hour.
+    One prefetch per pool at a time; it gives up when the pool is replaced, the
+    wait exceeds PREFETCH_MAX_WAIT_S, or a foreground call is waiting."""
     with pool.lock:
         if pool.prefetching:
             return
         pool.prefetching = True
 
+    def idle_wait() -> bool:
+        t_start = time.time()
+        while True:
+            now = time.time()
+            if _POOLS.get(pool.key) is not pool or now - t_start > PREFETCH_MAX_WAIT_S:
+                return False
+            quiet = PREFETCH_QUIET_S
+            lim = getattr(bot, "_LIMITER", None)
+            last = getattr(lim, "_last_fg", None)
+            fg_ago = (time.monotonic() - last) if isinstance(last, (int, float)) else 1e9
+            wait = max(PREFETCH_IDLE_S - (now - pool.last_fg), quiet - fg_ago, 0)
+            if wait <= 0:
+                return True
+            time.sleep(max(0.05, min(wait, 5.0, PREFETCH_MAX_WAIT_S / 4)))
+
     def run():
+        bot.net_context("ff-prefetch")
         try:
+            if not idle_wait():
+                return
             with bot.background():
                 for _ in range(PREFETCH_WAVES):
                     if pool.fg_waiting:
                         break
+                    n = min(MAX_WORKERS, _prefetch_budget(time.time()))
+                    if n <= 0:
+                        break
                     with pool.lock:
                         if pool.exhausted():
                             break
-                        scan(pool, MAX_WORKERS, PAGE_SIZE, fetch=fetch, cookie=cookie)
+                        before = pool.stats["requests"]
+                        scan(pool, n, PAGE_SIZE, fetch=fetch, cookie=cookie)
+                        made = pool.stats["requests"] - before
+                    with _PREFETCH_LOCK:
+                        _PREFETCH_LOG.extend([time.time()] * made)
+                    if made:
+                        _schedule_save(pool)
         except Exception as e:  # noqa: BLE001 — best effort
             print(f"[!] freefinds prefetch: {e}", file=sys.stderr)
         finally:
@@ -772,13 +1014,34 @@ def _prefetch(pool: Pool, fetch=None, cookie=None) -> None:
     threading.Thread(target=run, name="ff-prefetch", daemon=True).start()
 
 
+SEARCH_REUSE_S = 15 * 60
+
+
 def smart_search(tags: list, slice_: str = "top", max_results: int = 40,
                  budget: int = 8, geoname=None, fetch=None, cookie=None,
                  heard=(), owned=()) -> list:
     """Free-only search for arbitrary user tags: fans the tags out across the
     free co-tags (curated + mass-upload both kept, mass ones last)."""
+    # The same search again within SEARCH_REUSE_S reuses its pool (no new requests).
     res = find(pack="custom", slice_=slice_, max_results=max_results, bucket="all",
                budget=budget, geoname=geoname, extra_tags=[t.strip().lower().replace(" ", "-")
                                                            for t in tags if t.strip()],
-               refresh=True, fetch=fetch, cookie=cookie, heard=heard, owned=owned)
+               max_age=SEARCH_REUSE_S, fetch=fetch, cookie=cookie, heard=heard, owned=owned,
+               max_requests=budget)
     return sorted(res["results"], key=lambda it: it.get("bucket") == "mass_upload")
+
+
+def debug_state() -> dict:
+    """For /api/debug/net: pools in memory and what prefetch spent this hour."""
+    now = time.time()
+    with _POOLS_LOCK:
+        pools = list(_POOLS.values())
+    return {
+        "prefetch_last_hour": PREFETCH_PER_HOUR - _prefetch_budget(now),
+        "prefetch_per_hour": PREFETCH_PER_HOUR,
+        "caps": {"open": OPEN_CAP, "more": MORE_CAP,
+                 "pool_window_s": FG_WINDOW_S, "pool_window_max": FG_WINDOW_MAX},
+        "pools": [{"key": p.key, "items": len(p.items), "requests": p.stats.get("requests", 0),
+                   "fg_last_10min": p.fg_recent(now), "age_min": round((now - p.created) / 60),
+                   "prefetching": p.prefetching} for p in pools],
+    }

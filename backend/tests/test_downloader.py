@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 
@@ -527,6 +528,141 @@ class RobustnessTests(unittest.TestCase):
         http.get_text = flaky                          # a pasted link, network down:
         res = m.add_link(link)                         # an error answer, not a crash
         self.assertEqual((res["ok"], res.get("retry")), (False, True))
+
+    # ---- inbox politeness: what the 16-requests-in-3-min loop was ------------
+    def _inbox_mgr(self, http, msgs):
+        """msgs: [(message_id, link, date_header_or_None)]"""
+        class FakeImap:
+            def login(self, u, p): pass
+            def select(self, *a, **k): pass
+            def logout(self): pass
+            def search(self, *a): return "OK", [" ".join(str(i + 1) for i in range(len(msgs))).encode()]
+            def fetch(self, mid, what):
+                key, href, date = msgs[int(mid) - 1]
+                raw = ("Message-ID: <%s>\r\n%sContent-Type: text/html\r\n\r\n<a href=\"%s\">dl</a>"
+                       % (key, f"Date: {date}\r\n" if date else "", href.replace("&", "&amp;"))).encode()
+                return "OK", [(mid, raw)]
+        self.cfg["downloads"].update(imap_host="imap.example.com", imap_user="me@example.com")
+        self.kc["me@example.com"] = "pw"
+        m = self.mgr(http)
+        m._imap_factory = lambda host: FakeImap()
+        m._ensure_poller = lambda: None
+        m._ensure_worker = lambda: None
+        return m
+
+    def _counting(self, http):
+        opened = []
+        real = http.get_text
+
+        def get_text(url, cookie):
+            if "/download?" in url:
+                opened.append(url)
+            return real(url, cookie)
+        http.get_text = get_text
+        return opened
+
+    def test_inbox_never_opens_links_while_nothing_waits(self):
+        link = "https://bandcamp.com/download?from=email&id=111&sig=s"
+        http = FakeHttp(pages={link: download_page(111)})
+        opened = self._counting(http)
+        m = self._inbox_mgr(http, [("a", link, None), ("b", link + "x", None)])
+        for _ in range(5):
+            m.poll_inbox()
+        self.assertEqual(opened, [])
+
+    def test_expired_link_is_opened_once_not_every_poll(self):
+        link = "https://bandcamp.com/download?from=email&id=111&sig=old"
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=0.0)})
+        opened = []
+
+        def get_text(url, cookie, real=http.get_text):
+            if "/download?" in url:
+                opened.append(url)
+                raise D.urllib.error.HTTPError(url, 410, "Gone", {}, None)
+            return real(url, cookie)
+        http.get_text = get_text
+        m = self._inbox_mgr(http, [("old", link, None)])
+        j = self.job(m)
+        m.process(j)
+        self.assertEqual(j["state"], "emailed")
+        for _ in range(6):                      # 2 minutes of 20 s polls
+            m.poll_inbox()
+        self.assertEqual(len(opened), 1)
+
+    def test_transient_failures_give_up_after_max_tries(self):
+        link = "https://bandcamp.com/download?from=email&id=111&sig=s"
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=0.0)})
+        opened = []
+
+        def get_text(url, cookie, real=http.get_text):
+            if "/download?" in url:
+                opened.append(url)
+                raise D.urllib.error.URLError("timed out")
+            return real(url, cookie)
+        http.get_text = get_text
+        m = self._inbox_mgr(http, [("m1", link, None)])
+        j = self.job(m)
+        m.process(j)
+        for _ in range(10):
+            m.poll_inbox()
+        self.assertEqual(len(opened), D.MSG_MAX_TRIES)
+
+    def test_mail_older_than_the_request_is_not_opened(self):
+        import email.utils as eu
+        link = "https://bandcamp.com/download?from=email&id=111&sig=s"
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=0.0),
+                               link: download_page(111)})
+        opened = self._counting(http)
+        old = eu.formatdate(time.time() - 86400)
+        m = self._inbox_mgr(http, [("yesterday", link, old)])
+        j = self.job(m)
+        m.process(j)
+        m.poll_inbox()
+        self.assertEqual(opened, [])
+        self.assertIn("<yesterday>", m._seen_msgs)
+
+    def test_handled_messages_survive_a_restart(self):
+        link = "https://bandcamp.com/download?from=email&id=999&sig=s"
+        http = FakeHttp(pages={"https://artist.bandcamp.com/album/dub": release_page(min_price=0.0),
+                               link: download_page(999)})
+        opened = self._counting(http)
+        m = self._inbox_mgr(http, [("x", link, None)])
+        j = self.job(m)
+        m.process(j)
+        m.poll_inbox()                          # opened once: not this job's link
+        self.assertEqual(len(opened), 1)
+        m2 = self._inbox_mgr(http, [("x", link, None)])   # "the app restarted"
+        m2.restore()
+        m2.poll_inbox()
+        self.assertEqual(len(opened), 1)
+
+    def test_poll_interval_backs_off_and_stops(self):
+        m = self.mgr(FakeHttp())
+        waits = []
+        polls = [0]
+        job = {"id": "j", "url": "https://a.bandcamp.com/album/x", "state": "emailed",
+               "_emailed_at": time.time(), "_asked_at": time.time()}
+        m._jobs.append(job)
+
+        def poll():
+            polls[0] += 1
+            if polls[0] >= 8:
+                job["state"] = "done"
+            return 0
+        m.poll_inbox = poll
+
+        class W:
+            def wait(self, t): waits.append(t)
+            def clear(self): pass
+            def set(self): pass
+        m._poll_wake = W()
+        m._poller = threading.current_thread()
+        m._poll_loop()
+        self.assertEqual(polls[0], 8)           # stops once nothing waits
+        self.assertEqual(waits[0], D.POLL_S)
+        self.assertTrue(all(b >= a for a, b in zip(waits, waits[1:])))
+        self.assertLessEqual(max(waits), D.POLL_MAX_S)
+        self.assertGreater(waits[-1], D.POLL_S * 4)
 
     def test_big_batch_keeps_every_queued_job_and_survives_restart(self):
         m = self.mgr(FakeHttp())

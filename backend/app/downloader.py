@@ -22,6 +22,7 @@ import collections
 import contextlib
 import email
 import email.header
+import email.utils
 import html
 import hashlib
 import http.client
@@ -63,7 +64,10 @@ HISTORY_MAX = 2000
 CACHE_DIR = os.path.join(platform_hooks.support_dir(), "release-cache")
 CACHE_MAX_AGE_S = 3 * 86400  # a release zip kept for single-track downloads lives 3 days
 EMAIL_WAIT_S = 30 * 60      # give up waiting for Bandcamp's email after 30 min
-POLL_S = 20                 # inbox poll interval while emails are pending
+POLL_S = 20                 # first inbox poll interval while emails are pending...
+POLL_MAX_S = 180            # ...growing x1.5 per empty poll up to this (reset by a new request)
+MSG_MAX_TRIES = 3           # an emailed link that keeps failing is given up after this many tries
+MAIL_SKEW_S = 600           # emails dated this long before the request still count (clock skew)
 CHUNK = 256 * 1024          # read/write block for downloads and zip extraction
 PROGRESS_EVERY_S = 0.25     # progress counters are refreshed at most this often
 WORKER_IDLE_S = 120         # the worker thread exits after this long with nothing queued
@@ -225,9 +229,12 @@ def host_ok(url: str) -> bool:
         h = (p.hostname or "").lower()
     except ValueError:
         return False
-    return p.scheme in ("http", "https") and bool(h) and (
-        h == "bandcamp.com" or h.endswith(".bandcamp.com")
-        or h == "bcbits.com" or h.endswith(".bcbits.com"))
+    if p.scheme in ("http", "https") and bool(h) and (
+            h == "bandcamp.com" or h.endswith(".bandcamp.com")
+            or h == "bcbits.com" or h.endswith(".bcbits.com")):
+        return True
+    # an artist's custom-domain release page (read without the session cookie)
+    return bot.release_url_ok(url)
 
 
 def inbox_error(e: Exception, host: str) -> str:
@@ -660,7 +667,8 @@ def _cookie_for(url: str, cookie):
     """The session cookie only ever travels over https (Python's sockets don't
     go through Android's network security config, so nothing else stops a
     cleartext http:// link from leaking it)."""
-    return cookie if (url or "").lower().startswith("https://") else None
+    # ...and only to Bandcamp itself (never to an artist's custom domain).
+    return cookie if (url or "").lower().startswith("https://") and bot.cookie_host_ok(url) else None
 
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -677,7 +685,7 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 class Http:
     def __init__(self):
-        self._op = urllib.request.build_opener(_SafeRedirect)
+        self._op = urllib.request.build_opener(_SafeRedirect, bot.NET_METER)
 
     def get_text(self, url: str, cookie: str | None) -> str:
         if not host_ok(url):
@@ -755,6 +763,10 @@ class Downloader:
         self._worker = None
         self._poller = None
         self._seen_msgs: dict = {}     # insertion-ordered set, capped at SEEN_MSGS_MAX
+        self._seen_loaded = False
+        self._msg_tries: dict = {}     # message -> transient failures so far
+        self._poll_wake = threading.Event()
+        self._poll_interval = POLL_S
         self._swept = False
         global _CURRENT
         _CURRENT = weakref.ref(self)    # what the module-level active_count() reads
@@ -925,7 +937,7 @@ class Downloader:
             self._persist_jobs()
 
     # ---- survive restarts --------------------------------------------------
-    _KEEP_PRIVATE = ("_item_id", "_link", "_emailed_at", "_force")
+    _KEEP_PRIVATE = ("_item_id", "_link", "_emailed_at", "_asked_at", "_force")
     ACTIVE = ("queued", "resolving", "downloading", "unzipping")
 
     def _persist_jobs(self) -> None:
@@ -971,7 +983,11 @@ class Downloader:
                     self._queue.append(job["id"])
                     requeued += 1
                 elif job.get("state") == "emailed":
-                    job["_emailed_at"] = time.time()      # a fresh wait window
+                    # when the email was asked for (only mail newer than that can be
+                    # the answer), then a fresh wait window
+                    job["_asked_at"] = job.get("_asked_at") or job.get("_emailed_at") \
+                        or job.get("created") or time.time()
+                    job["_emailed_at"] = time.time()
                 self._jobs.append(job)
             self._trim_jobs()
         if requeued:
@@ -1508,6 +1524,7 @@ class Downloader:
                             and iid and j.get("_item_id") == iid), None)
         if pending:   # another track of this release already asked — one email covers both
             self._set(job, state="emailed", _emailed_at=time.time(),
+                      _asked_at=pending.get("_asked_at") or pending.get("_emailed_at") or time.time(),
                       note="waiting for the same Bandcamp email as the other track from this release")
             return
         url = urllib.parse.urljoin(job["url"], "/email_download")
@@ -1525,11 +1542,12 @@ class Downloader:
         if not ok:
             raise DownloadError("Bandcamp didn't accept the email request")
         auto = self.inbox_configured()
-        self._set(job, state="emailed", _emailed_at=time.time(),
+        self._set(job, state="emailed", _emailed_at=time.time(), _asked_at=time.time(),
                   note=(f"Bandcamp emailed the link to {s['email']} — "
                         + ("the app will pick it up from your inbox." if auto
                            else "paste the link here when it arrives.")))
         if auto:
+            self._poll_soon()
             self._ensure_poller()
 
     # ---- emailed links -----------------------------------------------------
@@ -1542,11 +1560,22 @@ class Downloader:
         if not m or not host_ok(m.group(0)):
             return {"ok": False, "error": "that isn't a Bandcamp download link"}
         link = m.group(0)
+        if match_only and not self._waiting(("emailed", "email_timeout")):
+            # From the inbox and nothing is waiting for an email: don't even open it
+            # (each open is a bandcamp.com/download request).
+            return {"ok": False, "error": "no download is waiting for this link"}
         cookie = self._cookie()
         try:
             dp = parse_download_page(self.http.get_text(link, cookie))
         except DownloadError as e:
             return {"ok": False, "error": str(e)}
+        except urllib.error.HTTPError as e:
+            # 429 / 5xx: worth another try later; any other 4xx (an expired or
+            # foreign link) never gets better — retrying it every poll was a loop.
+            retry = e.code == 429 or e.code >= 500
+            return {"ok": False, "retry": retry,
+                    "error": f"couldn't open the download link (HTTP {e.code})"
+                             + (" — try again" if retry else "")}
         except (OSError, http.client.HTTPException) as e:
             # URLError / HTTPError / timeouts: transient — the caller may retry
             # (the inbox poller keeps the email unhandled so it's seen again).
@@ -1587,9 +1616,14 @@ class Downloader:
                                                 daemon=True)
                 self._poller.start()
 
-    def _waiting(self) -> list:
+    def _waiting(self, states=("emailed",)) -> list:
         with self._lock:
-            return [j for j in self._jobs if j["state"] == "emailed"]
+            return [j for j in self._jobs if j["state"] in states]
+
+    def _poll_soon(self) -> None:
+        """A new email was asked for: poll at the short interval again."""
+        self._poll_interval = POLL_S
+        self._poll_wake.set()
 
     def _poller_exit(self) -> bool:
         """Stop the poller iff nothing waits — decided under the lock, and the
@@ -1604,6 +1638,7 @@ class Downloader:
             return True
 
     def _poll_loop(self) -> None:
+        self._poll_interval = POLL_S
         while True:
             waiting = self._waiting()
             if not waiting and self._poller_exit():
@@ -1613,8 +1648,9 @@ class Downloader:
                 if now - j.get("_emailed_at", now) > EMAIL_WAIT_S:
                     self._set(j, state="email_timeout",
                               note="No email from Bandcamp yet — paste the link when it arrives.")
+            found = 0
             try:
-                self.poll_inbox()
+                found = self.poll_inbox()
             except Exception as e:  # noqa: BLE001
                 _log(f"inbox poll: {e!r}")
                 why = inbox_error(e, self.settings()["imap_host"])
@@ -1625,7 +1661,12 @@ class Downloader:
                         if self._poller is threading.current_thread():
                             self._poller = None
                     return      # wrong password: stop retrying until the settings change
-            time.sleep(POLL_S)
+            # Back off while nothing turns up (20 s, 30 s, 45 s … 3 min); a new email
+            # request wakes the loop and resets the interval.
+            wait = self._poll_interval
+            self._poll_interval = POLL_S if found else min(POLL_MAX_S, wait * 1.5)
+            self._poll_wake.wait(wait)
+            self._poll_wake.clear()
 
     def poll_inbox(self) -> int:
         """One pass over the inbox: download links from Bandcamp's emails of the
@@ -1634,6 +1675,12 @@ class Downloader:
         pw = self._kc_get(s["imap_user"]) if s["imap_user"] else ""
         if not (s["imap_host"] and pw):
             return 0
+        self._load_seen()
+        # Only mail sent after the oldest pending request can carry its link.
+        asked = [j.get("_asked_at") or j.get("_emailed_at") or 0
+                 for j in self._waiting(("emailed", "email_timeout"))]
+        newer_than = (min(asked) - MAIL_SKEW_S) if asked and all(asked) else 0
+        n_seen = len(self._seen_msgs)
         M = self._imap_factory(s["imap_host"])
         found = 0
         try:
@@ -1645,11 +1692,21 @@ class Downloader:
             for mid in ids[-40:]:
                 # Headers first: every 20 s poll re-lists the last two days of
                 # Bandcamp mail, and handled ones needn't be downloaded again.
-                typ, hdr = M.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+                typ, hdr = M.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID DATE)])")
                 key = None
+                sent = None
                 if typ == "OK" and hdr and isinstance(hdr[0], tuple):
-                    key = email.message_from_bytes(hdr[0][1]).get("Message-ID")
+                    h = email.message_from_bytes(hdr[0][1])
+                    key = h.get("Message-ID")
+                    try:
+                        sent = email.utils.parsedate_to_datetime(h.get("Date")).timestamp() \
+                            if h.get("Date") else None
+                    except (TypeError, ValueError, OverflowError):
+                        sent = None
                 if key and key in self._seen_msgs:
+                    continue
+                if key and sent is not None and newer_than and sent < newer_than:
+                    self._mark_seen(key)        # older than any request: can't be an answer
                     continue
                 typ, msg = M.fetch(mid, "(BODY.PEEK[])")
                 if typ != "OK" or not msg or not isinstance(msg[0], tuple):
@@ -1665,13 +1722,43 @@ class Downloader:
                         found += 1
                     elif res.get("retry"):
                         transient = True
-                if not transient:      # a network hiccup must not lose the emailed link
-                    self._seen_msgs[key] = None
-                    while len(self._seen_msgs) > SEEN_MSGS_MAX:
-                        del self._seen_msgs[next(iter(self._seen_msgs))]
+                tries = self._msg_tries.get(key, 0) + 1 if transient else 0
+                if transient and tries < MSG_MAX_TRIES:
+                    self._msg_tries[key] = tries   # a network hiccup must not lose the link...
+                else:                              # ...but a link failing every time is dropped
+                    self._msg_tries.pop(key, None)
+                    self._mark_seen(key)
         finally:
             try:
                 M.logout()
             except Exception:  # noqa: BLE001
                 pass
+            if len(self._seen_msgs) != n_seen:
+                self._save_seen()
         return found
+
+    def _mark_seen(self, key) -> None:
+        self._seen_msgs[key] = None
+        while len(self._seen_msgs) > SEEN_MSGS_MAX:
+            del self._seen_msgs[next(iter(self._seen_msgs))]
+
+    def _load_seen(self) -> None:
+        """Handled inbox messages survive a restart (config `inbox_seen`): without
+        this, every launch re-opened every Bandcamp download link of the last two
+        days' mail."""
+        if self._seen_loaded:
+            return
+        self._seen_loaded = True
+        try:
+            saved = self._load().get("inbox_seen") or []
+        except Exception:  # noqa: BLE001
+            saved = []
+        for k in saved[-SEEN_MSGS_MAX:]:
+            if isinstance(k, str) and k not in self._seen_msgs:
+                self._seen_msgs[k] = None
+
+    def _save_seen(self) -> None:
+        try:
+            self._save("inbox_seen", list(self._seen_msgs)[-SEEN_MSGS_MAX:])
+        except Exception as e:  # noqa: BLE001
+            _log(f"saving handled inbox messages failed: {e!r}")

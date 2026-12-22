@@ -1,6 +1,6 @@
 # Tests
 
-Offline unit tests for the backend (344 tests). They use the standard library
+Offline unit tests for the backend (433 tests). They use the standard library
 only, so there is nothing to pip install. Run them from `backend/`:
 
 ```bash
@@ -13,6 +13,7 @@ python3 -m unittest discover tests -p test_carts.py   # one file
 | `test_api.py` | `api.py`: parsers, normalisers, `_request` retries / cache / gzip |
 | `test_bandcamp_bot.py` | `bandcamp_bot.search_page` paging, interrupted scans, HTTP retries |
 | `test_ratelimit.py` | shared rate limiter: 429 cool-down, background priority |
+| `test_net_budget.py` | request budget: background budgets, 429 / 403 pauses, context in worker threads, persistent server caches (price checks, tracklists, My Feed badge, Fan Feed per-fan refresh, avatar lookup), `/api/debug/net` |
 | `test_feed.py` | `feed.py` helpers + an end-to-end `build_feed` |
 | `test_discovery.py` | For You seeded by likes / playlists, `why` reasons, `/api/smartfeed` |
 | `test_dig.py` | `dig.py`: My Feed, supporters, fan crates, supporter radio |
@@ -42,6 +43,9 @@ Every test module starts with `import _support`. `tests/_support.py` does this:
   Bandcamp responses are fabricated fixtures (including malformed or missing
   fields), fed in by patching `api.*` / `bot.*` functions, injecting a fake
   `fetch`, or patching `urlopen`.
+- **No persistent cache.** It switches `netcache` (the on-disk cache of Bandcamp
+  answers) off, so nothing carries from one test to the next; tests of
+  persistence turn it on and clear it themselves.
 - **No sleeping.** It swaps the shared rate limiter for a no-op and stubs
   `bandcamp_bot._backoff`. `test_api` patches `time.sleep` for `api._request`
   retries.

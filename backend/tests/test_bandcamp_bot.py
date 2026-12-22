@@ -149,12 +149,46 @@ class FetchRetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_gives_up_after_max_tries(self):
+        calls, p = self.script(*[_http_error(503)] * bot.MAX_HTTP_TRIES)
+        with p, self.assertRaises(urllib.error.HTTPError) as cm:
+            bot._get_text("https://bandcamp.com/x")
+        self.assertEqual(cm.exception.code, 503)
+        self.assertEqual(len(calls), bot.MAX_HTTP_TRIES)
+
+    def test_429_retried_once_and_never_in_background(self):
         calls, p = self.script(*[_http_error(429)] * bot.MAX_HTTP_TRIES)
         with p, self.assertRaises(urllib.error.HTTPError) as cm:
             bot._get_text("https://bandcamp.com/x")
         self.assertEqual(cm.exception.code, 429)
-        self.assertEqual(len(calls), bot.MAX_HTTP_TRIES)
+        self.assertEqual(len(calls), 2)
+        calls, p = self.script(*[_http_error(429)] * bot.MAX_HTTP_TRIES)
+        with p, bot.background(), self.assertRaises(urllib.error.HTTPError):
+            bot._get_text("https://bandcamp.com/x")
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CustomDomainReleases(unittest.TestCase):
+    """Artists can serve their Bandcamp page from their own domain: reading the release
+    page is allowed (public addresses only); the session cookie never goes there."""
+
+    def test_release_url_ok(self):
+        from unittest import mock
+        import bandcamp_bot as b
+        with mock.patch.object(b, "_resolves_public", return_value=True):
+            self.assertTrue(b.release_url_ok("https://snazzytrax.com/album/open-minded-ep"))
+            self.assertTrue(b.release_url_ok("https://artist.bandcamp.com/track/x"))
+            self.assertFalse(b.release_url_ok("https://snazzytrax.com/admin"))          # not a release page
+            self.assertFalse(b.release_url_ok("ftp://snazzytrax.com/album/x"))
+        with mock.patch.object(b, "_resolves_public", return_value=False):
+            self.assertFalse(b.release_url_ok("https://intranet.example/album/x"))     # LAN / loopback
+
+    def test_cookie_never_goes_to_custom_domains(self):
+        import bandcamp_bot as b
+        import downloader as D
+        self.assertFalse(b.cookie_host_ok("https://snazzytrax.com/album/x"))
+        self.assertIsNone(D._cookie_for("https://snazzytrax.com/album/x", "identity=secret"))
+        self.assertEqual(D._cookie_for("https://artist.bandcamp.com/album/x", "identity=secret"), "identity=secret")

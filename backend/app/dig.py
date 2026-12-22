@@ -29,6 +29,13 @@ import api
 import bandcamp_bot
 from feed import MAX_WORKERS, _norm_url, _pmap, _tralbum_key
 
+try:
+    import netcache
+except Exception:  # noqa: BLE001
+    netcache = None
+
+LOCAL_BAND_TTL = 6 * 3600
+
 LOG_C = math.log(2_000_000)
 LABEL_PENALTY = 0.75   # supporter radio: 0.75 ** (already-picked same label)
 BAND_PENALTY = 0.55    # supporter radio: 0.55 ** (already-picked same artist)
@@ -273,11 +280,26 @@ def _local_band_releases(f: dict, cutoff: float, cookie: str | None,
     bid = _as_int(f.get("band_id"))
     if bid is None:
         return []
+    # One band's recent releases (a discography + up to `per_band` tracklists) are
+    # kept LOCAL_BAND_TTL across restarts: My Feed re-reads them at most that often
+    # instead of on every build (an app with ~100 local follows made 100-300 calls).
+    ck = f"lbr:{bid}:{int(cutoff // 86400)}:{per_band}"
+    if netcache is not None:
+        hit = netcache.get(ck)
+        if isinstance(hit, list):
+            return [dict(t, artistUrl=t.get("artistUrl") or f.get("artistUrl")) for t in hit]
+    out = _local_band_releases_fetch(f, bid, cutoff, cookie, per_band)
+    if netcache is not None and out is not None:
+        netcache.put(ck, out, LOCAL_BAND_TTL)
+    return out or []
+
+
+def _local_band_releases_fetch(f: dict, bid: int, cutoff: float, cookie, per_band: int):
     disco = api.band_discography(bid, cookie=cookie)
     if not isinstance(disco, dict) or not disco.get("ok"):
         if isinstance(disco, dict) and disco.get("error"):
             _log(f"discography for band {bid}: {disco.get('error')}")
-        return []
+        return None   # a failure: not cached
     items = disco.get("items")
     recent = [it for it in (items if isinstance(items, list) else [])
               if isinstance(it, dict) and _as_int(it.get("item_id")) is not None
@@ -431,7 +453,8 @@ def fan_crate(fan_id: int, kind: str = "collection", token: str | None = None,
     fid = _as_int(fan_id)
     if fid is None:
         return {"ok": False, "error": "bad fan id", "items": []}
-    resp = fetch(fid, older_than_token=token, count=count, cookie=cookie)
+    # Another fan's crate: cached 10 min (re-opening a fan, Fan Feed, radio).
+    resp = fetch(fid, older_than_token=token, count=count, cookie=cookie, cache_ttl=600)
     if not isinstance(resp, dict) or resp.get("error"):
         err = _d(resp).get("error")
         # Bandcamp answers a hidden collection/wishlist with a bare {"error": true}.
@@ -470,7 +493,7 @@ def supporter_radio(item_type: str, item_id: int, cookie: str | None = None,
         # Fetch every supporter's crate on a bounded pool (input order kept,
         # per-fan failures isolated + logged); scoring stays single-threaded.
         crates = _pmap(lambda fan: api.collection_items(fan["fan_id"], count=per_fan,
-                                                         cookie=cookie),
+                                                         cookie=cookie, cache_ttl=1800),
                        mined, label="supporter crate")
         for fan, resp in zip(mined, crates):
             items = resp.get("items") if isinstance(resp, dict) else None

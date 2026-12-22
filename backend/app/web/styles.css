@@ -1592,3 +1592,20 @@ html[data-navdir=back]::view-transition-new(main){animation-name:vtInBack}
   .lptip,.totop{transition:none}
 }
 @media (max-width:760px) and (prefers-reduced-motion:reduce){ .app,.player{transition:none} }
+
+/* tracklist arrow: bolder, larger and brighter so it's easy to spot */
+.trow > .albdrop-btn{color:var(--c-text-2)}
+.trow > .albdrop-btn .ic{width:22px;height:22px}
+.trow.playing > .albdrop-btn{color:var(--c-accent)}
+
+/* ---- phone playing row: header (title / artist / badges + price, button grid) ->
+   action-icon row -> waveform with the tracklist arrow at its end; the tracks drop
+   below. The action row stays on the row (the drop-down shows only the tracks). ---- */
+@media (max-width:760px){
+  .trow.playing .mwhy{grid-row:4}
+  .trow.playing > .rowacts{grid-column:1/-1;grid-row:5;margin-top:2px}
+  .trow.playing > .rowave{grid-column:1/4;grid-row:6}
+  .trow.playing > .albdrop-btn{grid-column:4;grid-row:6;align-self:center;justify-self:center}
+  .trow.playing:not(:has(> .albdrop-btn:not(.one))) > .rowave{grid-column:1/-1}
+}
+.trow.playing.bigrow + .albdrop > .albdrop-head{display:none}   /* its icons are on the row already */

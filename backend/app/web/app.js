@@ -89,10 +89,10 @@ function toastHTML(m,err){const t=$('toast');t.innerHTML=m;_showToast(t,err);}  
 const failToast=(what,e,retry)=>{ if(isAbort(e))return; toast(what+': '+errMsg(e),true,retry?{label:'Retry',fn:retry}:null); };
 // Render a loading / empty / error state into a container. `html` must already be safe;
 // `retry` (optional) adds a Retry button so a failed fetch is never a dead end.
-function stateBox(box,html,retry,ic){
+function stateBox(box,html,retry,ic,label){
   if(!box)return; box.innerHTML=`<div class="empty">${ic===false?'':`<div class="empty-art${ic==='alert'?' err':''}">${icon(ic||'disc')}</div>`}${html}</div>`;
   const sr=$('srStatus'); if(sr)sr.textContent=box.firstChild.textContent.trim();   // announce to screen readers
-  if(retry){ const b=el('button','btn retry'); b.type='button'; b.textContent='Retry'; b.onclick=retry; box.firstChild.append(document.createElement('br'),b); }
+  if(retry){ const b=el('button','btn retry'); b.type='button'; b.textContent=label||'Retry'; b.onclick=retry; box.firstChild.append(document.createElement('br'),b); }
 }
 // Loading: skeleton rows in the main list (a live message + shimmer), a spinner elsewhere.
 function loadingBox(box,msg){
@@ -135,7 +135,7 @@ function setLifecycle(state){
   LIFE.hidden=hidden;
   if(hidden){ LIFE.tasks.forEach(t=>{ if(!t.bg){ clearTimeout(t.timer); t.timer=0; } }); return; }
   let k=0; const now=Date.now();
-  LIFE.tasks.forEach((t,name)=>{ if(t.timer)return; if(t.due<=now)t.due=now+(k++)*400; _armTask(name,t); });   // catch-up
+  LIFE.tasks.forEach((t,name)=>{ if(t.timer)return; if(t.due<=now)t.due=now+400+(k++)*5000; _armTask(name,t); });   // catch-up, staggered (no burst on return)
   LIFE.onFg.forEach(f=>{ try{ f(); }catch{} });
 }
 window.__bcdLifecycle=s=>{ if(s==='background'||s==='foreground')setLifecycle(s); };
@@ -465,7 +465,25 @@ function streamTid(u){ const s=String(u||''); const m=s.match(/\/mp3-(?:128|v0)\
 const streamKey=u=>{ const id=streamTid(u); return id?'tid:'+id:String(u||'').split('?')[0]; };
 // Same track object, or the same stream (by track id: list rows and the queue may hold copies).
 const sameStream=(a,b)=>a===b||!!(a&&b&&a.stream&&b.stream&&streamKey(a.stream)===streamKey(b.stream));
-const cachedPeaks=u=>u?WAVE.cache[streamKey(u)]||null:null;
+// Peaks also persist across launches (localStorage, by track id, 1 byte per bar): a
+// replay, the notification and the row strip never download a known track's mp3 again
+// through /api/stream_proxy (the <audio> element already streams it once).
+const PEAKS_LS='wavepk:', PEAKS_IDX='wavepk_idx', PEAKS_MAX=300;
+function peaksLoad(k){
+  if(!k||!k.startsWith('tid:'))return null;
+  const v=lsGet(PEAKS_LS+k); if(!v)return null;
+  try{ const b=atob(v), a=new Float32Array(b.length); for(let i=0;i<b.length;i++)a[i]=b.charCodeAt(i)/255; return a.length?a:null; }catch{ return null; }
+}
+function peaksSave(k,p){
+  if(!k||!k.startsWith('tid:')||!p)return;
+  try{ let s=''; for(let i=0;i<p.length;i++)s+=String.fromCharCode(Math.round(Math.max(0,Math.min(1,p[i]||0))*255));
+    lsSet(PEAKS_LS+k,btoa(s));
+    let idx=[]; try{ idx=JSON.parse(lsGet(PEAKS_IDX)||'[]'); }catch{} if(!Array.isArray(idx))idx=[];
+    idx=idx.filter(x=>x!==k); idx.push(k);
+    while(idx.length>PEAKS_MAX){ const o=idx.shift(); try{ localStorage.removeItem(PEAKS_LS+o); }catch{} }
+    lsSet(PEAKS_IDX,JSON.stringify(idx)); }catch{}
+}
+const cachedPeaks=u=>{ if(!u)return null; const k=streamKey(u); if(WAVE.cache[k])return WAVE.cache[k]; const p=peaksLoad(k); if(p)WAVE.cache[k]=p; return p; };
 WAVE.fail={};   // streamKey -> {n, at}
 const waveBackoff=u=>{ const f=WAVE.fail[streamKey(u)]; return !!f&&Date.now()-f.at<Math.min(300000,15000*2**(f.n-1)); };
 // Fresh preview URL for a track whose signed stream URL went stale: re-read its release
@@ -474,7 +492,7 @@ const _restream={};   // releaseUrl -> in-flight /api/tracks
 function refreshStream(t){
   const u=t&&t.releaseUrl; if(!u)return Promise.resolve(null);
   if(!_restream[u]){ delete ALBUM_TRACKS[u]; delete ALBUM_DONE[u];
-    _restream[u]=albumTracks(u).finally(()=>{ delete _restream[u]; }); }
+    _restream[u]=albumTracks(u,true).finally(()=>{ delete _restream[u]; }); }
   return _restream[u].then(d=>{
     const tr=(d&&d.tracks||[]).filter(x=>x.stream); if(!tr.length)return null;
     const id=trackIdOf(t);
@@ -489,7 +507,7 @@ function refreshStream(t){
 WAVE.inflight={};
 function wavePeaks(streamUrl,t){
   const k=streamKey(streamUrl);
-  if(WAVE.cache[k])return Promise.resolve(WAVE.cache[k]);
+  const known=cachedPeaks(streamUrl); if(known)return Promise.resolve(known);
   if(WAVE.inflight[k])return WAVE.inflight[k];
   const once=async(url)=>{
     const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),30000);
@@ -517,7 +535,7 @@ function wavePeaks(streamUrl,t){
       await new Promise(r=>setTimeout(r,1500)); return await once(t&&t.stream&&streamKey(t.stream)===k?t.stream:streamUrl);   // one plain retry
     }
   })()
-    .then(peaks=>{ WAVE.cache[k]=peaks; delete WAVE.fail[k]; const ks=Object.keys(WAVE.cache); if(ks.length>200)delete WAVE.cache[ks[0]]; return peaks; },
+    .then(peaks=>{ WAVE.cache[k]=peaks; peaksSave(k,peaks); delete WAVE.fail[k]; const ks=Object.keys(WAVE.cache); if(ks.length>200)delete WAVE.cache[ks[0]]; return peaks; },
           err=>{ const f=WAVE.fail[k]; WAVE.fail[k]={n:(f?f.n:0)+1,at:Date.now()}; throw err; })   // back off, never give up for good
     .finally(()=>{ delete WAVE.inflight[k]; });
   WAVE.inflight[k]=p;
@@ -1123,21 +1141,24 @@ let _relThru=true;    // false while handing back from a played-through release
 const ALBUM_DONE={};   // resolved track lists (sync lookups from next())
 const ALBUM_TTL=30*60e3;   // tracklists carry signed stream URLs that expire: re-read after a while
 const ALBUM_CACHE_CAP=150;   // release tracklists kept in memory
-const albumTracks=url=>{ const c=ALBUM_DONE[url]; if(c&&Date.now()-(c._at||0)>ALBUM_TTL){ delete ALBUM_DONE[url]; delete ALBUM_TRACKS[url]; } return _albumTracks(url); };
-const _albumTracks=url=>(ALBUM_TRACKS[url]||=jget('/api/tracks?url='+encodeURIComponent(url)).then(d=>{ if(!d||!d.ok){ delete ALBUM_TRACKS[url]; return null; } d._at=Date.now(); ALBUM_DONE[url]=d; capObj(ALBUM_DONE,ALBUM_CACHE_CAP); capObj(ALBUM_TRACKS,ALBUM_CACHE_CAP); return d; }).catch(()=>{ delete ALBUM_TRACKS[url]; return null; }));
+const albumTracks=(url,fresh)=>{ const c=ALBUM_DONE[url]; if(c&&Date.now()-(c._at||0)>ALBUM_TTL){ delete ALBUM_DONE[url]; delete ALBUM_TRACKS[url]; } return _albumTracks(url,fresh); };
+// The server caches tracklists while their signed stream URLs last; `fresh` (a URL went
+// stale) makes it re-read the release page.
+const _albumTracks=(url,fresh)=>(ALBUM_TRACKS[url]||=jget('/api/tracks?url='+encodeURIComponent(url)+(fresh?'&fresh=1':'')).then(d=>{ if(!d||!d.ok){ delete ALBUM_TRACKS[url]; return null; } d._at=Date.now(); ALBUM_DONE[url]=d; capObj(ALBUM_DONE,ALBUM_CACHE_CAP); capObj(ALBUM_TRACKS,ALBUM_CACHE_CAP); return d; }).catch(()=>{ delete ALBUM_TRACKS[url]; return null; }));
 const relTrackCount=t=>(t&&(t.n_tracks||(PRICES[t.releaseUrl]&&PRICES[t.releaseUrl].n_tracks)))||0;
 const NODROP_VIEWS=new Set(['album','artist']);   // these already list every track of each release (Following uses release rows + drop-down)
 const canDrop=t=>!!(t&&t.releaseUrl)&&!NODROP_VIEWS.has(view.type);
 const EQ_HTML='<span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>';   // now-playing equalizer (paused = frozen)
-function playFromRow(i){ ALBUM_DROP_OPEN=true; play(i); }
+function playFromRow(i){ ALBUM_DROP_OPEN=false; play(i); }   // one track; the release's tracklist stays hidden until its arrow is tapped
 // The chevron every release row carries (rowEl). Hidden once the release turns out to be a single.
-function dropBtnHTML(t){ return canDrop(t)?`<button type="button" class="iconbtn albdrop-btn${relTrackCount(t)===1?' one':''}" title="Show this release’s tracks" aria-label="Show this release’s tracks" aria-expanded="false">${icon('chevron',2.2)}</button>`:''; }
+function dropBtnHTML(t){ return canDrop(t)?`<button type="button" class="iconbtn albdrop-btn${relTrackCount(t)===1?' one':''}" title="Show this release’s tracks" aria-label="Show this release’s tracks" aria-expanded="false">${icon('chevron',3)}</button>`:''; }
 function setChev(b,open){ if(!b)return; b.classList.toggle('open',open); b.setAttribute('aria-expanded',String(open)); b.title=open?'Hide this release’s tracks':'Show this release’s tracks'; b.setAttribute('aria-label',b.title); }
 function toggleRowDrop(row,t){
   const own=row.classList.contains('playing')&&!BIGROW_VIEWS.has(view.type);   // the playing row's drop-down follows playback
-  if(row._drop){ if(own)ALBUM_DROP_OPEN=false; closeRelDrop(row); return; }
-  if(own)ALBUM_DROP_OPEN=true;
+  if(row._drop){ if(own)ALBUM_DROP_OPEN=false; closeRelDrop(row); if(own)queueMicrotask(syncAlbumDrop); return; }
+  if(own)ALBUM_DROP_OPEN=true;   // the on-row player stays; the tracks open below it
   openRelDrop(row,t,own);
+  if(own)queueMicrotask(syncRowWave);
 }
 function openRelDrop(row,t,auto){
   if(row._drop){ row._drop.classList.toggle('auto',!!auto); return row._drop; }
@@ -1240,7 +1261,7 @@ function syncAlbumDrop(){
   document.querySelectorAll('.albdrop:not(.closing)').forEach(refreshAlbumDropMarks);
   if(!row||!t){ syncRowWave(); return; }
   const big=BIGROW_VIEWS.has(view.type);
-  if(row._drop){ if(!big&&ALBUM_DROP_OPEN)row._drop.classList.add('auto'); syncRowWave(); return; }
+  if(row._drop){ if(!big&&ALBUM_DROP_OPEN)row._drop.classList.add('auto'); if(!row.classList.contains('bigrow')&&t.releaseUrl)mountBigRow(row,t); syncRowWave(); return; }
   if(big){ if(!row.classList.contains('bigrow'))mountBigRow(row,t); syncRowWave(); return; }
   // Album / artist pages already list every track: the playing row gets the same
   // player as Free Finds' singles — action icons + waveform on the row itself.
@@ -1248,7 +1269,7 @@ function syncAlbumDrop(){
   if(!t.releaseUrl){ syncRowWave(); return; }
   const n=relTrackCount(t);
   if(n===1){ if(!row.classList.contains('bigrow'))mountBigRow(row,t); syncRowWave(); return; }   // single: actions + waveform on the row itself
-  if(!ALBUM_DROP_OPEN){ syncRowWave(); return; }
+  if(!ALBUM_DROP_OPEN){ if(!row.classList.contains('bigrow'))mountBigRow(row,t); syncRowWave(); return; }   // tracklist hidden: the player sits on the row
   if(n>1){ openRelDrop(row,t,true); syncRowWave(); return; }
   syncRowWave();
   // unknown count: look it up (cached), then drop down only for a multi-track release
@@ -1337,7 +1358,7 @@ async function extendQueue(autoplay){
     if(PQ.type==='artist'){
       await artistLoadInto(PQ.cfg, PQ.list, PQ.list.length+10);
     } else if(PQ.type==='freefinds'){
-      const fresh=await ffFill(PQ.cfg,PQ.list,4); if(fresh.length)PQ.list.push(...fresh);   // digs back in time if need be
+      const fresh=await ffFill(PQ.cfg,PQ.list,4,null,null,1); if(fresh.length)PQ.list.push(...fresh);   // digs back in time if need be
     } else {
       for(let tries=0; tries<8; tries++){
         if(PQ.cfg.cursor===null){ if(!advanceFallback(PQ.cfg)){ PQ.cfg.exhausted=true; break; } }
@@ -2175,7 +2196,8 @@ function ffUrl(cfg){
   const p=new URLSearchParams({pack:cfg.pack,slice:cfg.slice,bucket:cfg.bucket,max:String(cfg.max||FF_PAGE),cursor:String(cfg.cursor||0)});
   if(cfg.deep)p.set('deep','1'); if(cfg.surprise)p.set('mode','surprise');
   if(cfg.sess)p.set('sess',cfg.sess);   // one visit: a new one skips what you've already seen
-  p.set('hide_heard',hidesHeard('freefinds')?'1':'0');   // hidden here anyway: the server skips them
+  if(cfg.opening)p.set('open','1');     // opening a visit: these calls share one request allowance
+  p.set('hide_heard','1');   // Free Finds never offers a release you've already listened to
   return '/api/freefinds?'+p;
 }
 const ffTracks=d=>((d&&d.results)||[]).map(trackFromRelease).filter(t=>t.stream);
@@ -2214,24 +2236,29 @@ async function ffMore(cfg,have){
   const c=parseInt(d&&d.cursor); cfg.cursor=Number.isFinite(c)?c:((cfg.cursor||0)+60);
   if(d&&(d.exhausted||d.more===false))cfg.exhausted=true;
   cfg.back=!!(d&&d.back_in_time);
+  cfg.limited=!!(d&&(d.limited||d.throttled));   // a request cap stopped the dig: the user digs on
   FF.last=d;
   const seen=new Set((have||[]).map(t=>t.releaseUrl));
   return ffTracks(d).filter(t=>!seen.has(t.releaseUrl));
 }
 // Rows the list will actually show (listened / kept / excluded ones are hidden client-side).
 const ffVisible=ts=>ts.filter(t=>!isExcludedT(t)&&!(hidesHeard('freefinds')&&isPassed(t))&&!(hidesKept('freefinds')&&hasAction(t))).length;
-// Keep fetching (bounded) until there are `want` visible new rows or the pool is
-// exhausted everywhere back in time. onDig(cfg) runs before each extra fetch.
-const FF_FILL_TRIES=10;   // 20-release pages: up to ~200 scanned before giving up on a fill
+// Fetch (bounded) until there are `want` visible new rows, the pool is exhausted, or
+// the server says a request cap cut the dig short (`limited`) — then the list shows
+// what's there plus a "Dig deeper" button instead of auto-looping. Each server call
+// makes at most ~12 (first page of a visit) / ~6 (later) discover requests, so
+// opening Free Finds costs <= 2 calls (was up to 10 x ~20 requests).
+// onDig(cfg) runs before each extra fetch.
+const FF_FILL_TRIES=2;   // opening: the small first page, then one full page
 const FF_PAGE=20;   // small pages: each one comes back quickly and is shown as it lands
-async function ffFill(cfg,have,want,onDig,onPage){
+async function ffFill(cfg,have,want,onDig,onPage,tries){
   const out=[];
-  for(let i=0;i<FF_FILL_TRIES;i++){
+  for(let i=0;i<(tries||FF_FILL_TRIES);i++){
     if(i&&onDig&&onDig(cfg)===false)break;   // the view changed meanwhile
     const fresh=await ffMore(cfg,[...(have||[]),...out]);
     out.push(...fresh);
     if(onPage&&fresh.length&&onPage(fresh)===false)break;   // show each page as it arrives
-    if(cfg.exhausted||ffVisible(out)>=want)break;
+    if(cfg.exhausted||cfg.limited||ffVisible(out)>=want)break;
   }
   return out;
 }
@@ -2300,7 +2327,7 @@ async function openFreeFinds(keepVisit){
   // A visit = one fresh look at Free Finds (launch, nav, refresh, new pack): the server
   // then serves releases you haven't seen yet. Back keeps the visit (same list again).
   const sess=keepVisit&&FF.sess?FF.sess:(FF.sess=Date.now().toString(36)+Math.random().toString(36).slice(2,8));
-  view.cfg={pack:FF.pack,slice:FF.slice,deep:FF.deep,bucket:FF.bucket,surprise:FF.surprise,cursor:0,exhausted:false,sess,max:8};
+  view.cfg={pack:FF.pack,slice:FF.slice,deep:FF.deep,bucket:FF.bucket,surprise:FF.surprise,cursor:0,exhausted:false,sess,max:8,opening:true};
   view.reopen=()=>openFreeFinds(true); view.refresh=()=>openFreeFinds();
   activeNav('navFreeFinds'); $('filters').classList.remove('show');
   const sub=()=>`${ffPackLabel()} · ${FF.surprise?'surprise pool':FF_SLICES.find(([k])=>k===FF.slice)[1].toLowerCase()} · free downloads & name-your-price`;
@@ -2318,17 +2345,19 @@ async function openFreeFinds(keepVisit){
   const onPage=fresh=>{ if(_seq!==NAV_SEQ)return false;
     if(!shown){ if(!ffVisible(fresh))return; shown=true; Q.list=[...fresh]; renderRows(); ffToolbar(); return; }
     const at=Q.list.length; Q.list.push(...fresh); appendRows(fresh,at); };   // later pages slide in under the first
-  try{ tracks=await ffFill(view.cfg,[],12,c=>{ if(_seq!==NAV_SEQ)return false; if(shown)ffDigHint(c); else dig(c); },onPage); }
-  catch(e){ if(_seq===NAV_SEQ){ errorBox($('rows'),'Couldn’t dig up free music: '+errMsg(e),openFreeFinds); } return; }
+  const cfg0=view.cfg;
+  try{ tracks=await ffFill(cfg0,[],12,c=>{ if(_seq!==NAV_SEQ)return false; if(shown)ffDigHint(c); else dig(c); },onPage); }
+  catch(e){ cfg0.opening=false; if(_seq===NAV_SEQ){ errorBox($('rows'),'Couldn’t dig up free music: '+errMsg(e),openFreeFinds); } return; }
+  cfg0.opening=false;   // later pages: Load more / Dig deeper (each its own small allowance)
   if(_seq!==NAV_SEQ)return;
   ffDigHint(null); ffToolbar();
   if(!shown){ Q.list=tracks; renderRows(); }
   if(!tracks.length&&!view.cfg.exhausted){   // nothing yet, but older releases exist: keep digging
     const cfg=view.cfg, more=async()=>{ if(view.cfg!==cfg)return; loadingBox($('rows'),'Going further back in time…');
-      try{ const t=await ffFill(cfg,[],12,()=>view.cfg===cfg?void loadingBox($('rows'),'Going further back in time…'):false); if(view.cfg!==cfg)return;
-        Q.list=t; renderRows(); if(!t.length&&!cfg.exhausted)stateBox($('rows'),'Still digging further back in time for releases you haven’t heard…',more,'clock'); }
+      try{ const t=await ffFill(cfg,[],12,()=>view.cfg===cfg?void loadingBox($('rows'),'Going further back in time…'):false,null,1); if(view.cfg!==cfg)return;
+        Q.list=t; renderRows(); if(!t.length&&!cfg.exhausted)stateBox($('rows'),'Nothing new yet — older releases you haven’t heard may be further back in time.',more,'clock','Dig deeper'); }
       catch(e){ if(view.cfg===cfg)errorBox($('rows'),'Couldn’t dig up free music: '+errMsg(e),more); } };
-    stateBox($('rows'),'Still digging further back in time for releases you haven’t heard…',more,'clock');
+    stateBox($('rows'),'Nothing new yet — older releases you haven’t heard may be further back in time.',more,'clock','Dig deeper');
   } else if(!tracks.length){
     const mass=FF.bucket==='mass_upload';
     const heardAll=!mass&&FF.last&&(FF.last.pool_size||0)>0;   // the pool has releases — you've heard them all
@@ -2581,7 +2610,7 @@ function moreBtn(){
   const paged=(ty==='collection'||ty==='wishlist'||ty==='fan') ? !!(c&&c.more)
     : (ty==='station'||ty==='search'||ty==='surprise'||ty==='artist'||ty==='freefinds') ? !(c&&c.exhausted) : false;
   if(!paged){ if(ty==='freefinds'&&Q.list.length){ const n=el('div','endnote'); n.textContent='That’s everything free in this pack, all the way back in time — try another pack or Deep scan.'; box.appendChild(n); } return; }
-  const retry=!!(c&&c.retryErr), label=retry?'Couldn’t load more — Retry':'Load more';
+  const retry=!!(c&&c.retryErr), label=retry?'Couldn’t load more — Retry':(ty==='freefinds'&&c&&c.limited?'Dig deeper':'Load more');
   const b=el('button','more'+(retry?' retry':''));b.textContent=label; if(retry)b.title=c.retryErr;
   b.onclick=async()=>{ b.disabled=true; b.textContent='Loading…';
     try{ await loadMore(false); }catch(e){ failToast('Couldn’t load more',e,()=>b.click()); }
@@ -2601,13 +2630,13 @@ async function loadMore(autoplay){
     loadingMore=true;
     try{
       const cfg=view.cfg;
-      // keep digging (bounded) until a dozen visible rows turn up — older releases if need be
-      const fresh=await ffFill(cfg,Q.list,12,c=>view.cfg===cfg?void ffDigHint(c):false);
+      // one server call per Load more / scroll (the server caps its discover requests)
+      const fresh=await ffFill(cfg,Q.list,12,c=>view.cfg===cfg?void ffDigHint(c):false,null,1);
       if(view.cfg!==cfg)return;   // the view changed meanwhile
       ffDigHint(null);
       cfg._miss=ffVisible(fresh)?0:(cfg._miss||0)+1;   // pauses auto-loading after two misses
       if(fresh.length){ const at=Q.list.length; Q.list.push(...fresh); appendRows(fresh,at); if(autoplay)play(at); }
-      else if(!cfg.exhausted)toast('Still digging further back in time — tap Load more to keep going.');
+      else if(!cfg.exhausted)toast('Nothing new on this page — tap Dig deeper to go further back in time.');
       ffToolbar(); moreBtn();
     }finally{ loadingMore=false; if(view.type==='freefinds')ffDigHint(null); }
     return;
@@ -3101,7 +3130,7 @@ async function openFollowing(refresh){
   const all=folAll(), nb=(FOL.data.bands||[]).length, nl=(FOL.data.local||[]).length;
   setHero('star','Following',folHeroSub(),null,{kicker:'Library'});
   if(!MYFEED.data){   // new-release marks come from My Feed's data — fetch it in the background
-    jget('/api/myfeed').then(d=>{ if(!d||!d.ok)return; MYFEED.data=d; folComputeNew(d);
+    jget('/api/myfeed?stale_ok=1').then(d=>{ if(!d||!d.ok)return; MYFEED.data=d; folComputeNew(d);
       if(view.type==='following'&&FOL.ui){ FOL.ui.renderList(); FOL.ui.syncCtl&&FOL.ui.syncCtl(); $('heroSub').textContent=folHeroSub(); } }).catch(()=>{});
   } else if(!FOLNEW.map) folComputeNew(MYFEED.data);
   heroBtn(icon('plus')+' Add in bulk',()=>openBulkAdd(FOL.folder||''),'');
@@ -3439,7 +3468,7 @@ async function folPump(){
 }
 { const sc=document.querySelector('.main'); let tm=null; if(sc)sc.addEventListener('scroll',()=>{ if(view.type!=='following'||tm)return; tm=setTimeout(()=>{ tm=null; folPump(); },150); },{passive:true}); }
 async function folPlayRelease(cfg,k){
-  ALBUM_DROP_OPEN=true;   // the playing release drops down its tracklist (and follows playback)
+  ALBUM_DROP_OPEN=false;  // play one track; the tracklist opens only when its arrow is tapped
   if(cfg.rel[k]&&cfg.rel[k].state!=='ok')await folLoadRel(cfg,k);
   for(let j=k;j<cfg.discog.length;j++){ const r=cfg.rel[j]; if(r.state!=='ok'&&r.state!=='empty')await folLoadRel(cfg,j); if(r.idx.length){ if(view.cfg===cfg){ Q.list=cfg.list; play(r.idx[0]); } else { PQ.list=cfg.list; PQ.type='following'; PQ.cfg=cfg; _go(r.idx[0]); } return; } }
 }
@@ -3820,7 +3849,9 @@ function syncRowWave(){
   // compilation drop-down that's the highlighted track line, else the playing row.
   ensureCurPeaks();
   const t=curTrack();
-  const host=document.querySelector('.albdrop:not(.closing) .albdrop-tr.on')||document.querySelector('.trow.playing');
+  // the playing row keeps its waveform even when its tracklist is open (one consistent
+  // player: header, action icons, waveform + arrow, then the tracks below)
+  const host=document.querySelector('.rows .trow.playing')||document.querySelector('.albdrop:not(.closing) .albdrop-tr.on')||document.querySelector('.trow.playing');
   document.querySelectorAll('.rowave').forEach(x=>{ if(x.parentElement!==host)x.remove(); });
   if(!host||!t||!t.stream){ RW.row=null; RW.cv=null; drawMiniWave(); watchPlayingRow(null); return; }
   let w=host.querySelector(':scope > .rowave');
@@ -4043,9 +4074,10 @@ function syncFanFeedNav(){
   const n=FANFEED.newCount; b.textContent=n>99?'99+':String(n); b.style.display=n?'':'none'; b.title=n?`${n} new from your favourite fans`:'';
   const nav=$('navFanFeed'); if(nav)nav.style.display=FAVFANS.length?'':'none';
 }
-async function checkFanFeed(refresh){
+async function checkFanFeed(refresh,periodic){
   if(!FAVFANS.length){ FANFEED.newCount=0; syncFanFeedNav(); return null; }
-  let d; try{ d=await jget('/api/fanfeed'+(refresh?'?refresh=1':'')); }catch{ return null; }
+  // periodic: the server re-reads only a few of the stalest fans per check
+  let d; try{ d=await jget('/api/fanfeed'+(refresh?'?refresh=1':periodic?'?bg=1':'')); }catch{ return null; }
   if(!d||!d.ok)return null;
   FANFEED.data=d;
   const seen=fanSeen(), fresh=(d.items||[]).filter(t=>(t.added||0)>seen);
@@ -4625,7 +4657,21 @@ function rowEl(t,i){
 // move straight on to the next track (from anywhere: row, player, notification, swipe).
 function skipIfDisliked(t,u){
   const c=curTrack(); if(!c||!audio.src)return;
-  if(c===t||c.releaseUrl===u||(!EXCL_OWN_Q.has(PQ.type)&&isExcludedT(c)))next();
+  if(c===t||c.releaseUrl===u||(!EXCL_OWN_Q.has(PQ.type)&&isExcludedT(c))){ next(); revealPlaying(); }
+}
+// Bring the playing row into view once removed rows (and their open tracklists) have
+// finished collapsing — measuring earlier lands it off screen after a long release goes.
+function revealPlaying(){
+  const wait=MOTION.ok?(MOTION.dur3||320)+240:0;
+  setTimeout(()=>requestAnimationFrame(()=>{
+    const r=document.querySelector('.rows .trow.playing'), m=document.querySelector('.main'); if(!r||!m)return;
+    const rr=r.getBoundingClientRect(), mr=m.getBoundingClientRect(), pl=document.querySelector('.player'), ph=pl?pl.offsetHeight:0;
+    if(rr.top<mr.top+56||rr.bottom>mr.bottom-ph-16){
+      const top=m.scrollTop+rr.top-mr.top-Math.max(56,(mr.height-ph-rr.height)/3);
+      m.scrollTo({top:Math.max(0,top),behavior:MOTION.ok?'smooth':'auto'});
+    }
+    replay(r,'nowpulse');   // a short pulse marks the track that took over
+  }),wait);
 }
 // Hide a release everywhere (and teach the recommender) — shared by rows + player.
 async function dislikeTrack(t){
@@ -4690,9 +4736,25 @@ async function enrichPrices(){
     if(P)fillRelInfo(t,P);   // tags / year from a check already made (no new request for them)
     if(pc.textContent&&(t.n_tracks||(P&&'n_tracks' in P)))return;   // price + count known (or count unknowable)
     if(P&&'n_tracks' in P){ setPriceEl(pc,P); return; }
-    todo.push(t);
+    if(!_priceWatch(t))todo.push(t);   // checked once its row comes on screen
   });
-  if(!todo.length)return;
+  if(todo.length)await _priceRun(todo);
+}
+// Price checks (one release-page fetch each on the server, cached there for days) only
+// for rows that actually come on screen — a long My Feed / Following list used to
+// price-check every row it rendered.
+const _PRICE_Q=new Map();   // row element -> track, waiting for the next batch
+let _priceIO=null, _priceFlushT=0;
+function _priceWatch(t){
+  const r=t&&t._row; if(!r||typeof IntersectionObserver!=='function')return false;
+  _priceIO||=new IntersectionObserver(es=>{
+    es.forEach(e=>{ if(!e.isIntersecting)return; _priceIO.unobserve(e.target); const x=e.target._priceT; if(x&&x._row===e.target)_PRICE_Q.set(e.target,x); });
+    if(_PRICE_Q.size&&!_priceFlushT)_priceFlushT=setTimeout(()=>{ _priceFlushT=0; const ts=[..._PRICE_Q.values()]; _PRICE_Q.clear(); _priceRun(ts); },120);
+  });
+  if(r._priceT!==t){ r._priceT=t; _priceIO.observe(r); }
+  return true;
+}
+async function _priceRun(todo){
   // One check per release (a release's tracks share it), and never two in flight for the same URL.
   const byUrl=new Map(); todo.forEach(t=>{ if(!byUrl.has(t.releaseUrl))byUrl.set(t.releaseUrl,[]); byUrl.get(t.releaseUrl).push(t); });
   await mapLimit([...byUrl.keys()],4,async url=>{
@@ -4707,7 +4769,9 @@ function priceOf(url){
   if(PRICES[url]&&'n_tracks' in PRICES[url])return Promise.resolve(PRICES[url]);
   let p=PRICE_INFLIGHT.get(url);
   if(!p){ p=jget('/api/free_check?url='+encodeURIComponent(url)).catch(()=>null)
-            .then(s=>{ const info=(s&&s.ok)?{free:s.free,nyp:s.nyp,price:s.price,currency:s.currency,n_tracks:s.n_tracks,tags:s.tags,year:s.year}:{}; PRICES[url]=info; capObj(PRICES,PRICES_CAP); return info; })
+            .then(s=>{ const info=(s&&s.ok)?{free:s.free,nyp:s.nyp,price:s.price,currency:s.currency,n_tracks:s.n_tracks,tags:s.tags,year:s.year}:{};
+              if(!(s&&s.retry)){ PRICES[url]=info; capObj(PRICES,PRICES_CAP); }   // server paused background checks: ask again later
+              return info; })
             .finally(()=>PRICE_INFLIGHT.delete(url));
           PRICE_INFLIGHT.set(url,p); }
   return p;
@@ -5562,7 +5626,9 @@ function initCollapsibles(){
 }
 // Background check for unheard new releases → badge on My Feed.
 async function refreshFeedBadge(){
-  try{ const d=await jget('/api/myfeed'); if(!d||!d.ok)return; MYFEED.data=d; folComputeNew(d);
+  // stale_ok: answered from the server's cached feed (up to 6 h old, rebuilt in the
+  // background at most hourly) — the badge alone never walks every follow
+  try{ const d=await jget('/api/myfeed?stale_ok=1'); if(!d||!d.ok)return; MYFEED.data=d; folComputeNew(d);
     const n=(d.tracks||[]).filter(t=>t.date&&t.date>Date.now()/1000-3*86400&&!(t.releaseUrl&&PLAYED_URLS.has(t.releaseUrl))).length;
     const b=$('feedBadge'); if(b){ b.textContent=n; b.style.display=n?'':'none'; b.title=n+' unheard releases from the last 3 days'; } }catch{}
 }
@@ -5618,7 +5684,12 @@ function a11y(root){
 }
 new MutationObserver(ms=>{ for(const m of ms)m.addedNodes.forEach(a11y); }).observe(document.body,{childList:true,subtree:true});
 a11y(document.body);
-const FANFEED_EVERY_MS=20*60*1000, FEED_BADGE_EVERY_MS=30*60*1000;   // background checks (parked while hidden)
+// Background checks (parked while hidden). Each is cheap on the server: My Feed's badge
+// reads a cached feed (rebuilt at most hourly, never two at once) and Fan Feed re-reads
+// at most a few stale fans per check. First runs are staggered after launch so they
+// never pile onto Free Finds opening.
+const FANFEED_EVERY_MS=45*60*1000, FEED_BADGE_EVERY_MS=60*60*1000;
+const FANFEED_FIRST_MS=90*1000, FEED_BADGE_FIRST_MS=3*60*1000;
 async function init(){
   applyIcons();
   renderScope();
@@ -5630,13 +5701,13 @@ async function init(){
   loadStations();
   await loadAccount();
   await Promise.all([loadLiked(),loadPlaylists(),loadCart(),loadFavFans()]);
-  every('fanfeed',FANFEED_EVERY_MS,()=>checkFanFeed(false),4000);   // paused in the background, caught up on return
+  every('fanfeed',FANFEED_EVERY_MS,()=>checkFanFeed(false,true),FANFEED_FIRST_MS);   // paused in the background, caught up on return
   try{const fw=await jget('/api/follows');FOLLOWS=fw.follows||[];syncFollowNav();}catch(e){ failToast('Couldn’t load your follows',e); }
   try{const pd=await jget('/api/played');(pd.played||[]).forEach(u=>u&&PLAYED_URLS.add(u));}catch(e){ console.warn('played',e); }  // authoritative heard-set for station filtering (optional)
   loadTags();
   await loadExcl();
   openFreeFinds();   // every launch starts in Free Finds (it never autoplays; a notification tap still opens Fan Feed via __bcdOpen)
-  every('feedbadge',FEED_BADGE_EVERY_MS,refreshFeedBadge);
+  every('feedbadge',FEED_BADGE_EVERY_MS,refreshFeedBadge,FEED_BADGE_FIRST_MS);
   loadDlSettings(); pollDl();
 }
 /* ============================== phone / touch layer ==============================

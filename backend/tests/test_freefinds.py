@@ -564,16 +564,26 @@ class BackInTime(unittest.TestCase):
         self.assertIn("2022", years)
 
     def test_never_an_empty_page_while_older_pages_exist(self):
-        """Everything near the top is heard: dig past the budget rather than
-        come back empty, while older pages exist."""
+        """Everything near the top is heard: dig past the budget (within the
+        per-call request cap) rather than come back empty; a page cut short by the
+        cap says `limited`, and the next call ("Dig deeper") carries on."""
         recent = [_dated(f"r{i}", 12, 2025) for i in range(5)]   # 5 pages, all heard
         old = [_dated("old", 12, 2019)]
         fake = FakeBandcamp({("tech-house", "free-download"): [_dated("co", 12, 2026)],
                              ("tech-house",): recent + old})
         heard = {ff.parse(x, ("tech-house",))["url"] for p in recent for x in p}
         heard |= {ff.parse(x, ("x",))["url"] for x in fake.pages[("tech-house", "free-download")][0]}
-        r = ff.find(pack="tech-house", max_results=12, budget=2, fetch=fake, now=NOW,
-                    hide=heard, heard=heard, session="s")
+        kw = dict(pack="tech-house", max_results=12, budget=2, fetch=fake, now=NOW,
+                  hide=heard, heard=heard, session="s")
+        r = ff.find(**kw)
+        # nothing fresh near the top: a user's request may dig past the open cap
+        # (up to USER_DIG_MAX) rather than come back empty
+        self.assertLessEqual(r["stats"]["requests_this_call"], ff.USER_DIG_MAX)
+        if not r["count"]:
+            self.assertTrue(r["limited"])
+            self.assertTrue(r["more"])
+            r = ff.find(offset=int(r["cursor"]), **kw)
+            self.assertLessEqual(r["stats"]["requests_this_call"], ff.USER_DIG_MAX)
         self.assertGreater(r["count"], 0)
         self.assertTrue(r["back_in_time"])
         self.assertFalse(heard & {i["url"] for i in r["results"]})
@@ -605,7 +615,15 @@ class BackInTime(unittest.TestCase):
 
     def test_background_prefetch_digs_ahead(self):
         import threading
-        fake = self._fake()
+        from unittest import mock
+        import bandcamp_bot
+        inner = self._fake()
+        bg_flags = []
+
+        def fake(payload, cookie=None):          # records the priority of each request
+            bg_flags.append((threading.current_thread().name.startswith(("ff-prefetch", "ff-scan")),
+                             getattr(bandcamp_bot._PRIO, "bg", 0) > 0))
+            return inner(payload, cookie)
         done = threading.Event()
         real = ff.scan
 
@@ -615,8 +633,9 @@ class BackInTime(unittest.TestCase):
             finally:
                 if threading.current_thread().name == "ff-prefetch":
                     done.set()
-        from unittest import mock
-        with mock.patch.object(ff, "scan", scan):
+        ff._PREFETCH_LOG.clear()
+        with mock.patch.object(ff, "scan", scan), mock.patch.object(ff, "PREFETCH_IDLE_S", 0), \
+                mock.patch.object(ff, "PREFETCH_QUIET_S", 0):
             r = ff.find(pack="tech-house", max_results=12, budget=1, fetch=fake, now=NOW,
                         prefetch=True)
             self.assertTrue(done.wait(5))
@@ -625,7 +644,147 @@ class BackInTime(unittest.TestCase):
             if not pool.prefetching:
                 break
             time.sleep(0.02)
-        self.assertGreater(len(pool.items), r["count"])
+        fg_calls = r["stats"]["requests_this_call"]
+        self.assertEqual(pool.stats["requests"], fg_calls + ff.MAX_WORKERS)   # one wave
+        # every prefetch request ran at background priority, also on scan workers
+        self.assertTrue(all(bg for in_bg_thread, bg in bg_flags[fg_calls:]))
+        self.assertEqual(len(ff._PREFETCH_LOG), ff.MAX_WORKERS)
+
+    def test_prefetch_waits_for_idle_and_respects_hourly_budget(self):
+        from unittest import mock
+        fake = self._fake()
+        with mock.patch.object(ff, "_prefetch") as pf:
+            ff.find(pack="tech-house", max_results=12, budget=1, fetch=fake, now=NOW,
+                    prefetch=True)
+        self.assertEqual(pf.call_count, 1)
+        ff._POOLS.clear()
+        # budget spent: the prefetch thread makes no request at all
+        ff._PREFETCH_LOG.clear()
+        ff._PREFETCH_LOG.extend([time.time()] * ff.PREFETCH_PER_HOUR)
+        fake = self._fake()
+        with mock.patch.object(ff, "PREFETCH_IDLE_S", 0), mock.patch.object(ff, "PREFETCH_QUIET_S", 0):
+            r = ff.find(pack="tech-house", max_results=12, budget=1, fetch=fake, now=NOW,
+                        prefetch=True)
+            pool = ff._POOLS[next(iter(ff._POOLS))]
+            for _ in range(100):
+                if not pool.prefetching:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(len(fake.calls), r["stats"]["requests_this_call"])
+        ff._PREFETCH_LOG.clear()
+        # not idle yet (the pack was just used): nothing happens within the wait
+        ff._POOLS.clear()
+        fake = self._fake()
+        with mock.patch.object(ff, "PREFETCH_MAX_WAIT_S", 0.3):
+            r = ff.find(pack="tech-house", max_results=12, budget=1, fetch=fake, now=NOW,
+                        prefetch=True)
+            pool = ff._POOLS[next(iter(ff._POOLS))]
+            for _ in range(200):
+                if not pool.prefetching:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(len(fake.calls), r["stats"]["requests_this_call"])
+
+
+class RequestCaps(unittest.TestCase):
+    """Rate-limit safety: per-call and per-pool caps on discover requests."""
+    def setUp(self):
+        ff._POOLS.clear()
+
+    def _all_heard(self):
+        # 30 pages per lane, everything heard: a dig that never finds a fresh row
+        pages = {ln: [_page(f"{'-'.join(ln)}{i}", 12) for i in range(30)]
+                 for ln in ff.pack_lanes("dance-all", deep=False)}
+        fake = FakeBandcamp(pages)
+        heard = {ff.parse(x, ln)["url"] for ln, ps in pages.items() for p in ps for x in p}
+        return fake, heard
+
+    def test_open_and_more_are_capped(self):
+        fake, heard = self._all_heard()
+        kw = dict(pack="dance-all", max_results=20, fetch=fake, now=NOW, hide=heard,
+                  heard=heard, session="s", budget=ff.MAX_BUDGET)
+        # nothing fresh anywhere: each user request digs at most USER_DIG_MAX
+        # (the floor that keeps a page from coming back empty), then says `limited`
+        r = ff.find(**kw)
+        self.assertLessEqual(len(fake.calls), ff.USER_DIG_MAX)
+        self.assertTrue(r["limited"])
+        n = len(fake.calls)
+        r = ff.find(offset=int(r["cursor"]), **kw)
+        self.assertLessEqual(len(fake.calls) - n, ff.USER_DIG_MAX)
+        self.assertTrue(r["limited"])
+
+    def test_opening_calls_share_one_allowance(self):
+        fake, heard = self._all_heard()
+        kw = dict(pack="dance-all", max_results=20, fetch=fake, now=NOW, hide=heard,
+                  heard=heard, session="s", budget=ff.MAX_BUDGET, opening=True)
+        r = ff.find(**kw)
+        ff.find(offset=int(r["cursor"]), **kw)      # the visit's second opening call
+        self.assertLessEqual(len(fake.calls), 2 * ff.USER_DIG_MAX)
+        kw["session"] = "s2"                         # a new visit gets a new allowance
+        n = len(fake.calls)
+        ff.find(**kw)
+        self.assertGreater(len(fake.calls), n)
+
+    def test_runaway_client_loop_is_bounded_per_pool(self):
+        fake, heard = self._all_heard()
+        kw = dict(pack="dance-all", max_results=20, fetch=fake, now=NOW, hide=heard,
+                  heard=heard, session="s", budget=ff.MAX_BUDGET)
+        r = ff.find(**kw)
+        for _ in range(30):                       # a client stuck in a fill loop
+            r = ff.find(offset=int(r["cursor"]), **kw)
+        # the user floor can't feed a runaway loop: hard ceiling per pool per window
+        self.assertLessEqual(len(fake.calls), ff.FG_WINDOW_HARD)
+        self.assertTrue(r["throttled"])
+        self.assertEqual(r["stats"]["requests_this_call"], 0)
+
+
+class Persistence(unittest.TestCase):
+    """A pack's pool survives a restart: reopening it makes no discover request."""
+    def setUp(self):
+        import netcache
+        self.nc = netcache
+        netcache.enabled = True
+        netcache.clear()
+        ff._POOLS.clear()
+
+    def tearDown(self):
+        self.nc.clear()
+        self.nc.enabled = False
+        ff._POOLS.clear()
+
+    def test_reopen_after_restart_uses_saved_pool(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 30), _page("b", 30)]})
+        r1 = ff.find(pack="house", max_results=10, fetch=fake, now=NOW, session="v1")
+        self.assertGreater(len(fake.calls), 0)
+        n = len(fake.calls)
+        pool = ff._POOLS[next(iter(ff._POOLS))]
+        ff._save_pool(pool)                       # (normally debounced)
+        ff._POOLS.clear()                         # "restart"
+        r2 = ff.find(pack="house", max_results=10, fetch=fake, now=NOW, session="v2",
+                     seen={i["url"] for i in r1["results"]})
+        self.assertEqual(len(fake.calls), n)      # served from the saved pool
+        self.assertEqual(r2["count"], 10)
+        self.assertFalse({i["url"] for i in r1["results"]} & {i["url"] for i in r2["results"]})
+        # cursors survived too: digging on continues where it left off
+        self.assertEqual(ff._POOLS[next(iter(ff._POOLS))].cursor, pool.cursor)
+
+    def test_expired_or_refreshed_pool_is_rebuilt(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 30)]})
+        ff.find(pack="house", max_results=10, fetch=fake, now=NOW)
+        pool = ff._POOLS[next(iter(ff._POOLS))]
+        pool.created -= ff.POOL_TTL - 30          # saved with < 60 s left: not worth keeping
+        ff._save_pool(pool)
+        ff._POOLS.clear()
+        n = len(fake.calls)
+        ff.find(pack="house", max_results=10, fetch=fake, now=NOW)
+        self.assertGreater(len(fake.calls), n)
+
+    def test_surprise_pools_are_not_saved(self):
+        fake = FakeBandcamp({("house", "free-download"): [_page("a", 30)]})
+        ff.find(pack="house", surprise=True, max_results=10, fetch=fake, now=NOW)
+        pool = ff._POOLS[next(iter(ff._POOLS))]
+        ff._save_pool(pool)
+        self.assertIsNone(self.nc.get("ffpool:" + pool.key))
 
 
 class FfSeenStore(unittest.TestCase):

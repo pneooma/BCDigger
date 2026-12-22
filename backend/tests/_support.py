@@ -40,6 +40,11 @@ urllib.request.urlopen = _blocked_urlopen
 
 import api  # noqa: E402
 import bandcamp_bot  # noqa: E402
+import netcache  # noqa: E402
+
+# The persistent cache (support dir) would carry answers from one test into the
+# next: off by default; tests of persistence switch it on for themselves.
+netcache.enabled = False
 
 
 class _NoLimit:
@@ -53,6 +58,12 @@ class _NoLimit:
 
     def note_ok(self):
         pass
+
+    def note_block(self):
+        pass
+
+    def stats(self):
+        return {}
 
 
 # Never sleep in tests: neutralize the shared rate limiter and bandcamp_bot's

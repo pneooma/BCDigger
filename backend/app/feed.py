@@ -188,9 +188,10 @@ def _pmap(fn, items, workers: int = MAX_WORKERS, label: str = "task") -> list:
 
     if workers <= 1 or len(items) == 1:
         return [_safe(it) for it in items]
+    # carry_context: workers keep the caller's background priority + NetMeter cause
     with ThreadPoolExecutor(max_workers=min(workers, len(items)),
                             thread_name_prefix=f"bc-{label}") as ex:
-        return list(ex.map(_safe, items))
+        return list(ex.map(bandcamp_bot.carry_context(_safe), items))
 
 
 def _background(fn, label: str = "task"):
@@ -205,7 +206,7 @@ def _background(fn, label: str = "task"):
         except Exception as e:  # noqa: BLE001 — isolated, logged
             _log(f"{label} failed: {type(e).__name__}: {e}")
 
-    t = threading.Thread(target=run, name=f"bc-{label}", daemon=True)
+    t = threading.Thread(target=bandcamp_bot.carry_context(run), name=f"bc-{label}", daemon=True)
     t.start()
 
     def join():

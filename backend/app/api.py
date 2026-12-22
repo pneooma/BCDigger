@@ -138,7 +138,18 @@ RETRY_BUDGET = 90.0
 # URL + a hash of the cookie so different sessions never share entries.
 # Errors are never cached.
 CACHE_TTL = 300.0
-CACHE_MAX_ENTRIES = 256
+CACHE_MAX_ENTRIES = 1024
+# Per-endpoint TTLs (seconds). A release's details only change when the artist
+# edits it, but its preview stream URLs are signed and expire, so tracklists live
+# an hour; a discography a few hours. Read-only POSTs (feeds, follows, other fans'
+# crates, search) are cached too — keyed by their payload — so re-opening a view
+# doesn't re-ask Bandcamp the same thing.
+TTL_TRALBUM = 3600.0
+TTL_BAND = 6 * 3600.0
+TTL_FAN_FEED = 600.0
+TTL_FOLLOWING = 3600.0
+TTL_SEARCH = 600.0
+TTL_COLLECTORS = 1800.0
 
 log = logging.getLogger("digger.api")
 
@@ -206,6 +217,11 @@ class _TTLCache:
         with self._lock:
             self._data.clear()
 
+    def drop(self, pred) -> None:
+        with self._lock:
+            for k in [k for k in self._data if pred(k)]:
+                del self._data[k]
+
 
 _CACHE = _TTLCache()
 
@@ -215,9 +231,17 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
-def _cache_key(url: str, cookie: str | None) -> tuple:
+def drop_cached(url: str) -> None:
+    """Forget every cached response for `url` (any cookie / payload), e.g. the
+    follow list right after the user followed someone."""
+    _CACHE.drop(lambda k: k and k[0] == url)
+
+
+def _cache_key(url: str, cookie: str | None, payload=None) -> tuple:
     ck = hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16] if cookie else ""
-    return (url, ck)
+    if payload is None:
+        return (url, ck)
+    return (url, ck, json.dumps(payload, sort_keys=True, default=str))
 
 
 def _request(
@@ -237,7 +261,12 @@ def _request(
     of total sleep. Every attempt carries a socket timeout.
 
     Successful GET responses are cached in memory for `cache_ttl` seconds
-    (default CACHE_TTL; 0 disables). POSTs are never cached.
+    (default CACHE_TTL; 0 disables). POSTs are cached only when the caller
+    passes a `cache_ttl` (read-only endpoints), keyed by URL + payload.
+
+    Politeness: a 429 is retried at most once (after the shared cool-down) and
+    never for background work; a 403 from Bandcamp pauses background work; when
+    the shared limiter refuses a background request it returns an error at once.
 
     On any unrecoverable failure returns {"error": "..."} instead of raising,
     and logs the failure. A non-dict JSON body (e.g. a bare list) is wrapped
@@ -250,8 +279,12 @@ def _request(
     if timeout <= 0:
         timeout = DEFAULT_TIMEOUT
 
-    ttl = CACHE_TTL if cache_ttl is None else float(cache_ttl)
-    key = _cache_key(url, cookie) if method == "GET" and ttl > 0 else None
+    if method == "GET":
+        ttl = CACHE_TTL if cache_ttl is None else float(cache_ttl)
+        key = _cache_key(url, cookie) if ttl > 0 else None
+    else:
+        ttl = float(cache_ttl or 0)
+        key = _cache_key(url, cookie, payload) if ttl > 0 else None
     if key is not None:
         cached = _CACHE.get(key)
         if cached is not None:
@@ -280,9 +313,14 @@ def _request(
 
     last_err = "unknown error"
     slept = 0.0
+    throttled = 0
+    import bandcamp_bot
     for attempt in range(MAX_TRIES):
         retry_http: urllib.error.HTTPError | None = None
-        _limiter().acquire()
+        try:
+            _limiter().acquire()
+        except bandcamp_bot.BackgroundPaused as e:
+            return {"error": f"paused: {e}", "paused": True}
         try:
             req = urllib.request.Request(
                 url, data=data, headers=_headers(cookie, req_extra), method=method,
@@ -305,13 +343,23 @@ def _request(
                 return {"error": last_err}
             # Retry only on throttle / transient server errors.
             if not (e.code == 429 or 500 <= e.code < 600):
+                if e.code == 403 and bandcamp_bot.is_bandcamp_block(e):
+                    try:
+                        _limiter().note_block()   # maybe a soft block: background pauses
+                    except Exception:  # noqa: BLE001
+                        pass
                 log.warning("api: %s", last_err)
                 return {"error": last_err}
             if e.code == 429:   # pause ALL Bandcamp traffic, not just this thread
+                throttled += 1
                 try:
                     _limiter().note_throttle(e.headers.get("Retry-After") if e.headers else None)
                 except Exception:  # noqa: BLE001
                     pass
+                # one retry after the cool-down at most; background work gives up
+                if throttled >= 2 or getattr(bandcamp_bot._PRIO, "bg", 0) > 0:
+                    log.warning("api: %s — giving up (throttled)", last_err)
+                    return {"error": last_err, "throttled": True}
             retry_http = e
         except urllib.error.URLError as e:
             # Network-level hiccup (DNS, refused, TLS, connect timeout).
@@ -505,7 +553,8 @@ def search(query: str, types: str | None = None, limit: int = 20,
         "full_page": False,
         "fan_id": None,
     }
-    data = _request(SEARCH_URL, method="POST", payload=payload, cookie=cookie)
+    data = _request(SEARCH_URL, method="POST", payload=payload, cookie=cookie,
+                    cache_ttl=TTL_SEARCH)
     if "error" in data:
         return data
     # Defensively trim the results list to `limit` if present.
@@ -526,7 +575,8 @@ def tralbum_details(band_id: int, tralbum_id: int, tralbum_type: str = "a",
     # urlencode so a non-numeric id can't smuggle extra query parameters.
     qs = urllib.parse.urlencode({"band_id": band_id, "tralbum_id": tralbum_id,
                                  "tralbum_type": tt})
-    return _request(f"{TRALBUM_DETAILS_URL}?{qs}", method="GET", cookie=cookie)
+    return _request(f"{TRALBUM_DETAILS_URL}?{qs}", method="GET", cookie=cookie,
+                    cache_ttl=TTL_TRALBUM)
 
 
 def band_details(band_id: int, cookie: str | None = None) -> dict:
@@ -536,7 +586,8 @@ def band_details(band_id: int, cookie: str | None = None) -> dict:
     {"error": "..."} on failure.
     """
     qs = urllib.parse.urlencode({"band_id": band_id})
-    return _request(f"{BAND_DETAILS_URL}?{qs}", method="GET", cookie=cookie)
+    return _request(f"{BAND_DETAILS_URL}?{qs}", method="GET", cookie=cookie,
+                    cache_ttl=TTL_BAND)
 
 
 def band_discography(band_id: int, cookie: str | None = None) -> dict:
@@ -714,7 +765,8 @@ def collection_summary(cookie: str | None = None) -> dict:
 
 
 def collection_items(fan_id: int, older_than_token: str | None = None,
-                     count: int = 40, cookie: str | None = None) -> dict:
+                     count: int = 40, cookie: str | None = None,
+                     cache_ttl: float = 0) -> dict:
     """A cursor-paginated page of a fan's collected (purchased/owned) items.
 
     Pass the previous page's `last_token` as `older_than_token` to page further
@@ -731,11 +783,13 @@ def collection_items(fan_id: int, older_than_token: str | None = None,
         "older_than_token": older_than_token or "9999999999::a::",
         "count": count,
     }
-    return _request(COLLECTION_ITEMS_URL, method="POST", payload=payload, cookie=cookie)
+    return _request(COLLECTION_ITEMS_URL, method="POST", payload=payload, cookie=cookie,
+                    cache_ttl=cache_ttl)
 
 
 def wishlist_items(fan_id: int, older_than_token: str | None = None,
-                   count: int = 40, cookie: str | None = None) -> dict:
+                   count: int = 40, cookie: str | None = None,
+                   cache_ttl: float = 0) -> dict:
     """A cursor-paginated page of a fan's wishlist items.
 
     Same shape and pagination as collection_items().
@@ -749,7 +803,8 @@ def wishlist_items(fan_id: int, older_than_token: str | None = None,
         "older_than_token": older_than_token or "9999999999::a::",
         "count": count,
     }
-    return _request(WISHLIST_ITEMS_URL, method="POST", payload=payload, cookie=cookie)
+    return _request(WISHLIST_ITEMS_URL, method="POST", payload=payload, cookie=cookie,
+                    cache_ttl=cache_ttl)
 
 
 def tralbum_collectors(tralbum_type: str = "a", tralbum_id: int = 0,
@@ -779,7 +834,7 @@ def tralbum_collectors(tralbum_type: str = "a", tralbum_id: int = 0,
     except (TypeError, ValueError):
         return {"error": f"bad tralbum_id/count: {tralbum_id!r}/{count!r}"}
     return _request(TRALBUM_COLLECTORS_URL, method="POST", payload=payload,
-                    cookie=cookie)
+                    cookie=cookie, cache_ttl=TTL_COLLECTORS)
 
 
 def following_bands(fan_id: int, token: str | None = None, count: int = 100,
@@ -787,7 +842,8 @@ def following_bands(fan_id: int, token: str | None = None, count: int = 100,
     """A page of the artists/labels `fan_id` follows (`followeers` list)."""
     payload = {"fan_id": fan_id, "older_than_token": token or "9999999999:9999999999",
                "count": count}
-    return _request(FOLLOWING_BANDS_URL, method="POST", payload=payload, cookie=cookie)
+    return _request(FOLLOWING_BANDS_URL, method="POST", payload=payload, cookie=cookie,
+                    cache_ttl=TTL_FOLLOWING)
 
 
 def following_fans(fan_id: int, token: str | None = None, count: int = 100,
@@ -795,7 +851,8 @@ def following_fans(fan_id: int, token: str | None = None, count: int = 100,
     """A page of the fans `fan_id` follows (`followeers` list)."""
     payload = {"fan_id": fan_id, "older_than_token": token or "9999999999:9999999999",
                "count": count}
-    return _request(FOLLOWING_FANS_URL, method="POST", payload=payload, cookie=cookie)
+    return _request(FOLLOWING_FANS_URL, method="POST", payload=payload, cookie=cookie,
+                    cache_ttl=TTL_FOLLOWING)
 
 
 def all_following(fan_id: int, kind: str = "bands", cookie: str | None = None,
@@ -823,7 +880,7 @@ def fan_feed(fan_id: int, older_than: int | str | None = None,
     """One page (~20 stories) of the logged-in fan's home feed."""
     payload = {"fan_id": fan_id, "older_than": str(older_than or 9999999999)}
     return _request(FAN_FEED_URL, method="POST", payload=payload, cookie=cookie,
-                    form=True)
+                    form=True, cache_ttl=TTL_FAN_FEED)
 
 
 def image_url(image_id, size: int = 42, art: bool = False) -> str | None:
@@ -1080,9 +1137,10 @@ def search_everything(query: str, cookie: str | None = None) -> dict:
         return {"results": [], "tags": []}
     filters = ["b", "t", "a", "f"]
     # "" (unfiltered) is only asked for its tag/genre matches — filtered queries omit them.
+    import bandcamp_bot
+    one = bandcamp_bot.carry_context(lambda f: search(q, types=f, limit=50, cookie=cookie))
     with ThreadPoolExecutor(max_workers=5) as ex:
-        raw = dict(zip(filters + [""], ex.map(
-            lambda f: search(q, types=f, limit=50, cookie=cookie), filters + [""])))
+        raw = dict(zip(filters + [""], ex.map(one, filters + [""])))
     tags = _search_tags(raw.get(""))
     rows = {}
     for f in filters:

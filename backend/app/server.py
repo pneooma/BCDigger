@@ -73,6 +73,10 @@ try:
     import downloader  # noqa: E402 — automatic free / $0 name-your-price downloads
 except Exception:  # noqa: BLE001
     downloader = None
+try:
+    import netcache  # noqa: E402 — persistent cache of Bandcamp answers
+except Exception:  # noqa: BLE001
+    netcache = None
 
 # When frozen by PyInstaller, bundled data lives under sys._MEIPASS (web/ is
 # added there); otherwise it sits next to this source file.
@@ -221,7 +225,7 @@ class _BandcampOnlyRedirect(bot.SafeRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_PROXY_OPENER = urllib.request.build_opener(_BandcampOnlyRedirect)
+_PROXY_OPENER = urllib.request.build_opener(_BandcampOnlyRedirect, bot.NET_METER)
 
 
 def _like_track_id(v) -> str | None:
@@ -394,7 +398,6 @@ def _follow_key(f: dict) -> str:
 _LOCAL_FILES: "OrderedDict[str, str]" = OrderedDict()
 _LOCAL_FILES_MAX = 4096
 _LOCAL_FILES_LOCK = threading.Lock()
-_FANFEED_CACHE: dict = {}   # fan-id list -> (ts, response)
 
 
 def _persist(key: str, value) -> None:
@@ -432,22 +435,141 @@ def _prune_cache(cache: dict, cap: int, default_ttl: float) -> None:
             cache.pop(k, None)
 
 
-def _cached(key: str, ttl: float, build, refresh: bool = False):
-    """Return a cached build() result younger than ttl, else rebuild (only
-    successful {"ok": True} results are cached)."""
+_FLIGHTS: dict = {}           # cache key -> Event while one thread builds it
+_FLIGHTS_LOCK = threading.Lock()
+
+
+def _cache_put(key: str, data: dict, ttl: float, persist: float = 0.0, ts=None) -> None:
+    with _CACHE_LOCK:
+        _CACHE[key] = {"ts": ts or time.time(), "ttl": ttl, "data": data}
+        if len(_CACHE) > _CACHE_MAX:
+            _prune_cache(_CACHE, _CACHE_MAX, 86400)
+    if persist and netcache is not None and ts is None:
+        netcache.put("srv:" + key, data, persist)
+
+
+def _cache_drop(prefix: str) -> None:
+    """Forget cached results whose key starts with `prefix` (memory + disk)."""
+    with _CACHE_LOCK:
+        for k in [k for k in _CACHE if k.startswith(prefix)]:
+            _CACHE.pop(k, None)
+    if netcache is not None:
+        netcache.delete(prefix="srv:" + prefix)
+
+
+def _cache_peek(key: str, max_age: float):
+    """(age_s, data) of a cached result (memory, else disk) younger than max_age."""
     hit = _CACHE.get(key)
-    if hit and not refresh and time.time() - hit["ts"] < ttl:
-        return {**hit["data"], "cached": True}
-    data = build()
-    if isinstance(data, dict) and data.get("ok"):
-        with _CACHE_LOCK:
-            _CACHE[key] = {"ts": time.time(), "ttl": ttl, "data": data}
-            if len(_CACHE) > _CACHE_MAX:
-                _prune_cache(_CACHE, _CACHE_MAX, 86400)
-    return data
+    now = time.time()
+    if hit and now - hit["ts"] < max_age:
+        return now - hit["ts"], hit["data"]
+    if netcache is not None:
+        e = netcache.get_entry("srv:" + key, max_stale=max_age)
+        if e and now - e[0] < max_age and isinstance(e[1], dict):
+            _cache_put(key, e[1], max_age, ts=e[0])   # warm memory, keep its age
+            return now - e[0], e[1]
+    return None
+
+
+def _cached(key: str, ttl: float, build, refresh: bool = False, persist: float = 0.0):
+    """Return a cached build() result younger than ttl, else rebuild (only
+    successful {"ok": True} results are cached). `persist` (seconds) also keeps
+    the result on disk (netcache) so it survives an app restart. Concurrent
+    callers of the same key wait for one build instead of each asking Bandcamp."""
+    if not refresh:
+        hit = _cache_peek(key, ttl)
+        if hit:
+            return {**hit[1], "cached": True}
+    with _FLIGHTS_LOCK:
+        ev = _FLIGHTS.get(key)
+        mine = ev is None
+        if mine:
+            ev = _FLIGHTS[key] = threading.Event()
+    if not mine:
+        ev.wait(120)
+        hit = _cache_peek(key, ttl)
+        if hit:
+            return {**hit[1], "cached": True}
+    try:
+        data = build()
+        if isinstance(data, dict) and data.get("ok"):
+            _cache_put(key, data, ttl, persist)
+        return data
+    finally:
+        if mine:
+            with _FLIGHTS_LOCK:
+                _FLIGHTS.pop(key, None)
+            ev.set()
+
+
+def _stream_ttl(obj, default: float = 3600.0, cap: float = 6 * 3600.0) -> float:
+    """How long a payload holding signed preview-stream URLs may be cached: until
+    the earliest `ts=` that lies in the future (an expiry, minus 5 min), else
+    `default` (the client re-resolves a stale URL with ?fresh=1 anyway)."""
+    now = time.time()
+    best = None
+    for m in re.finditer(r"[?&]ts=(\d{9,11})", json.dumps(obj, default=str)):
+        t = int(m.group(1))
+        if t > now + 600:
+            best = t if best is None else min(best, t)
+    if best is not None:
+        return max(60.0, min(cap, best - now - 300))
+    return default
 
 
 _PREWARM_MAX = 2
+FREE_CHECK_TTL = 3 * 86400
+MYFEED_TTL = 3600            # My Feed rebuilt at most hourly (was 20 min, under a 30 min badge timer)
+MYFEED_STALE = 6 * 3600      # ...and a cached one shown up to 6 h old by the badge check,
+MYFEED_BADGE_REBUILD = 2 * 3600   # which rebuilds it (in the background) once past 2 h
+FANFEED_TTL = 30 * 60        # one favourite fan's crates are re-read at most this often
+FANFEED_BG_FANS = 8          # a periodic Fan Feed check re-reads at most this many fans
+
+
+def _bg_rebuild(key: str, ttl: float, build, persist: float) -> None:
+    """Rebuild a cached result on a daemon thread (one per key at a time)."""
+    with _FLIGHTS_LOCK:
+        if key in _FLIGHTS:
+            return
+    def run():
+        bot.net_context("rebuild " + key.split(":", 1)[0])
+        try:
+            _cached(key, ttl, build, refresh=True, persist=persist)
+        except Exception as e:  # noqa: BLE001
+            _log(f"rebuild {key}: {e}")
+    threading.Thread(target=run, name="cache-rebuild", daemon=True).start()
+
+
+def _album_tracks(url: str, fresh: bool = False) -> dict:
+    """/api/tracks: a release page's tracklist, cached (memory + disk) while its
+    signed stream URLs stay valid; ?fresh=1 (a stream URL went stale) re-reads it.
+    The same page carries the price, so it also fills the /api/free_check cache."""
+    key = f"trk:{url}"
+    if not fresh:
+        hit = _cache_peek(key, 6 * 3600)
+        if hit and hit[0] < (hit[1].get("_ttl") or 3600):
+            return {k: v for k, v in hit[1].items() if k != "_ttl"}
+    d = bot.album_tracks(url, cookie=BROWSER.cookie_header or None)
+    st = d.pop("free_status", None) if isinstance(d, dict) else None
+    if isinstance(d, dict) and d.get("ok"):
+        ttl = _stream_ttl(d)
+        _cache_put(key, {**d, "_ttl": ttl}, ttl, persist=ttl)
+        if isinstance(st, dict) and st.get("free") is not None:
+            _cache_put(f"fc:{url}", {"ok": True, **st}, FREE_CHECK_TTL, persist=FREE_CHECK_TTL)
+    return d
+
+
+def _tralbum(band_id: int, tralbum_id: int, ttype: str) -> dict:
+    """/api/tralbum (mobile API tracklist), cached like _album_tracks."""
+    key = f"tra:{band_id}:{tralbum_id}:{ttype}"
+    hit = _cache_peek(key, 6 * 3600)
+    if hit and hit[0] < (hit[1].get("_ttl") or 3600):
+        return {k: v for k, v in hit[1].items() if k != "_ttl"}
+    d = api.tralbum_tracks(band_id, tralbum_id, ttype, cookie=BROWSER.cookie_header or None)
+    if isinstance(d, dict) and d.get("ok"):
+        ttl = _stream_ttl(d)
+        _cache_put(key, {**d, "_ttl": ttl}, ttl, persist=ttl)
+    return d
 
 
 def _engagement():
@@ -466,10 +588,25 @@ def _engagement():
 def _feed_cache_put(key: str, data: dict) -> None:
     """Store a smart-feed build. The key embeds strong_n / exclusion count, so
     every like/download mints a new key; prune so stale variants (each a large
-    payload) don't pile up for the 6h TTL."""
+    payload) don't pile up for the 6h TTL. Also kept on disk (a build is ~40
+    Bandcamp calls; an app restart shouldn't redo it)."""
     with _CACHE_LOCK:
         _FEED_CACHE[key] = {"ts": time.time(), "data": data}
         _prune_cache(_FEED_CACHE, _FEED_CACHE_MAX, _FEED_TTL)
+    if netcache is not None:
+        netcache.put("sf:" + key, data, _FEED_TTL)
+
+
+def _feed_cache_get(key: str):
+    """{"ts", "data"} of a smart-feed variant (memory, else disk), or None."""
+    entry = _FEED_CACHE.get(key)
+    if entry is None and netcache is not None:
+        e = netcache.get_entry("sf:" + key)
+        if e and isinstance(e[1], dict):
+            entry = {"ts": e[0], "data": e[1]}
+            with _CACHE_LOCK:
+                _FEED_CACHE[key] = entry
+    return entry
 
 
 def _smartfeed_key(fan_id, exclude, free_only, genre_key, strong_n, n_excl,
@@ -524,6 +661,24 @@ def _smartfeed_seeds(q: dict):
     return mode, pid, taste, liked, None, None
 
 
+_IDENTITY_TRY: dict = {}
+
+
+def _identity_refresh_due() -> bool:
+    """The avatar lookup (2-3 Bandcamp requests) runs at most once a day — a fan
+    without a profile photo made it on every launch before."""
+    now = time.time()
+    last = _IDENTITY_TRY.get("t")
+    if last is None and netcache is not None:
+        last = netcache.get("acct:identity_try")
+    if last and now - float(last) < 86400:
+        return False
+    _IDENTITY_TRY["t"] = now
+    if netcache is not None:
+        netcache.put("acct:identity_try", now, 86400)
+    return True
+
+
 def _session():
     """(cookie, fan_id, identity) from the saved login, or (None, None, {})."""
     try:
@@ -544,7 +699,7 @@ def _owned_ids(cookie, fan_id) -> set:
         look = ((cs or {}).get("collection_summary") or {}).get("tralbum_lookup") or {}
         return {"ok": True, "ids": [v.get("item_id") for v in look.values()
                                     if isinstance(v, dict)]}
-    return set(_cached(f"owned:{fan_id}", 3600, build).get("ids") or [])
+    return set(_cached(f"owned:{fan_id}", 3600, build, persist=3600).get("ids") or [])
 
 _VA_NAMES = {"various artists", "various", "va", "v/a", "v.a.", "compilation", "unknown artist"}
 _ARTIST_SPLIT = re.compile(r"\s*(?:,|&|\+|/|\bfeat\.?|\bft\.?|\bvs\.?)\s*")
@@ -817,6 +972,7 @@ class Handler(BaseHTTPRequestHandler):
         if (path.startswith("/api/") and path not in _TOKEN_EXEMPT
                 and not self._token_ok()):
             return self._deny_unauthorized()
+        bot.net_context("GET " + path)   # NetMeter: tag outgoing requests with their cause
         try:
             return self._route_get(path, q)
         except Exception as e:  # noqa: BLE001 — last-resort: never drop the socket
@@ -831,19 +987,31 @@ class Handler(BaseHTTPRequestHandler):
     def _route_get(self, path: str, q: dict):
         if path in ("/", "/index.html"):
             return self._serve_index(q)
+        if path == "/api/debug/net":   # what the app has been asking Bandcamp for
+            out = {"ok": True, **bot.net_summary(float(_qint(q, "window", 600, 60, 86400)))}
+            if freefinds is not None:
+                try:
+                    out["freefinds"] = freefinds.debug_state()
+                except Exception as e:  # noqa: BLE001
+                    out["freefinds"] = {"error": str(e)}
+            return self._json(out)
         if path == "/api/version":
             return self._json(_version_info())
         if path == "/api/free_check":
             url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
             if not url:
                 return self._json({"ok": False, "error": "missing url"}, 400)
-            if not _host_allowed(url):
+            if not bot.release_url_ok(url):   # Bandcamp, or an artist's custom-domain release page
                 return self._json({"ok": False, "error": "forbidden host"}, 400)
             try:
                 def build():
                     st = bot.release_free_status(url, cookie=BROWSER.cookie_header or None)
                     return {"ok": st.get("free") is not None, **st}   # cache only real answers
-                st = _cached(f"fc:{url}", 86400, build)
+                # A release's price rarely changes: kept 3 days, across restarts (one
+                # release page fetch per row otherwise, every launch).
+                st = _cached(f"fc:{url}", FREE_CHECK_TTL, build, persist=FREE_CHECK_TTL)
+                if st.get("paused"):   # background budget spent / Bandcamp pushed back
+                    return self._json({"ok": False, "retry": True, "error": st["paused"]})
                 return self._json({**st, "ok": True})
             except Exception as e:  # noqa: BLE001 — scraper may raise anything
                 _log(f"free_check {url}: {e}")
@@ -856,9 +1024,9 @@ class Handler(BaseHTTPRequestHandler):
             url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
             if not url:
                 return self._json({"ok": False, "error": "missing url"}, 400)
-            if not _host_allowed(url):
+            if not bot.release_url_ok(url):   # Bandcamp, or an artist's custom-domain release page
                 return self._json({"ok": False, "error": "forbidden host"}, 400)
-            return self._json(bot.album_tracks(url, cookie=BROWSER.cookie_header or None))
+            return self._json(_album_tracks(url, fresh=_qstr(q, "fresh", maxlen=4) in ("1", "true")))
         if path == "/api/band":
             band_id = _qstr(q, "band_id", maxlen=32)
             if not band_id:
@@ -868,8 +1036,10 @@ class Handler(BaseHTTPRequestHandler):
             if api is None:
                 return self._json({"ok": False, "error": "api unavailable"}, 503)
             try:
-                return self._json({"ok": True, **api.band_discography(
-                    int(band_id), cookie=BROWSER.cookie_header or None)})
+                def build_band():
+                    return api.band_discography(int(band_id), cookie=BROWSER.cookie_header or None)
+                d = _cached(f"band:{band_id}", 6 * 3600, build_band, persist=6 * 3600)
+                return self._json({**d, "ok": True})
             except Exception as e:  # noqa: BLE001 — upstream/network failure
                 _log(f"band {band_id}: {e}")
                 return self._json({"ok": False, "error": str(e)}, 502)
@@ -888,9 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
             if api is None:
                 return self._json({"ok": False, "error": "api unavailable"}, 503)
             try:
-                return self._json({"ok": True, **api.tralbum_tracks(
-                    int(band_id), int(tralbum_id), ttype,
-                    cookie=BROWSER.cookie_header or None)})
+                return self._json({"ok": True, **_tralbum(int(band_id), int(tralbum_id), ttype)})
             except Exception as e:  # noqa: BLE001 — upstream/network failure
                 _log(f"tralbum {band_id}/{tralbum_id}: {e}")
                 return self._json({"ok": False, "error": str(e)}, 502)
@@ -1005,6 +1173,7 @@ class Handler(BaseHTTPRequestHandler):
         # JSON only: a browser can't send application/json cross-origin without
         # a CORS preflight (which this server never answers), so no HTML form /
         # text/plain "simple request" can reach a handler.
+        bot.net_context("POST " + path)   # NetMeter: tag outgoing requests with their cause
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype != "application/json":
             self.close_connection = True
@@ -1424,20 +1593,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "unknown action"}, 400)
             STATE["fav_fans"] = fans
             _persist("fav_fans", fans)
-        _FANFEED_CACHE.clear()
         self._json({"ok": True, "fans": fans})
 
     def _api_fanfeed(self, q: dict) -> None:
         """What your favourite supporters recently bought + wishlisted, newest first.
-        Cached ~20 min (each refresh is 2 Bandcamp calls per fan)."""
+
+        Each fan's two crates (2 Bandcamp calls) are cached per fan for FANFEED_TTL
+        (memory + disk), and only stale fans are re-read: an open re-reads every
+        stale fan, `?bg=1` (the periodic check) at most FANFEED_BG_FANS of the
+        stalest, `?refresh=1` every fan older than a minute."""
         if dig is None:
             return self._json({"ok": False, "error": "unavailable", "items": []})
         fans = list(STATE["fav_fans"])[:60]
-        key = ",".join(str(f.get("fan_id")) for f in fans)
-        hit = _FANFEED_CACHE.get(key)
-        if hit and _qstr(q, "refresh") != "1" and time.time() - hit[0] < 20 * 60:
-            return self._json({**hit[1], "cached": True})
+        refresh = _qstr(q, "refresh") == "1"
+        periodic = _qstr(q, "bg") == "1"
         cookie = BROWSER.cookie_header or None
+        now = time.time()
+        max_age = 60 if refresh else FANFEED_TTL
+        jobs, have = [], {}
+        for f in fans:
+            for kind in ("collection", "wishlist"):
+                hit = _cache_peek(f"fancrate:{f.get('fan_id')}:{kind}", 6 * 3600)
+                if hit:
+                    have[(str(f.get("fan_id")), kind)] = hit[1]
+                if not hit or hit[0] >= max_age:
+                    jobs.append(((f, kind), hit[0] if hit else 1e9))
+        jobs.sort(key=lambda j: -j[1])                       # stalest first
+        if periodic:
+            jobs = jobs[:FANFEED_BG_FANS * 2]
+        errors = 0
 
         def crate(job):
             f, kind = job
@@ -1446,25 +1630,28 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001 — one fan's failure never sinks the feed
                 return f, kind, {"ok": False, "error": str(e), "items": []}
 
-        jobs = [(f, k) for f in fans for k in ("collection", "wishlist")]
-        items, errors = [], 0
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            for f, kind, d in ex.map(crate, jobs):
-                if not d.get("ok"):
-                    errors += 1
-                    continue
-                for t in d.get("items") or []:
+        if jobs:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for f, kind, d in ex.map(bot.carry_context(crate), [j for j, _age in jobs]):
+                    if not d.get("ok"):
+                        errors += 1
+                        continue
+                    d = {"ok": True, "items": d.get("items") or []}
+                    _cache_put(f"fancrate:{f['fan_id']}:{kind}", d, 6 * 3600, persist=6 * 3600)
+                    have[(str(f["fan_id"]), kind)] = d
+        items = []
+        for f in fans:
+            for kind in ("collection", "wishlist"):
+                d = have.get((str(f.get("fan_id")), kind))
+                for t in (d or {}).get("items") or []:
                     t = dict(t)
                     t.update(fan_id=f["fan_id"], fan_name=f.get("name") or f.get("username") or "",
                              fan_image=f.get("image") or "",
                              fan_act="bought" if kind == "collection" else "wishlisted")
                     items.append(t)
         items.sort(key=lambda t: t.get("added") or 0, reverse=True)
-        out = {"ok": True, "items": items[:600], "fans": len(fans), "errors": errors,
-               "ts": int(time.time())}
-        _FANFEED_CACHE.clear()
-        _FANFEED_CACHE[key] = (time.time(), out)
-        self._json(out)
+        self._json({"ok": True, "items": items[:600], "fans": len(fans), "errors": errors,
+                    "ts": int(now), "fetched": len(jobs), "cached": not jobs})
 
     def _api_stations(self) -> None:
         body = self._read_body()
@@ -1559,7 +1746,8 @@ class Handler(BaseHTTPRequestHandler):
                 if sess and sess.get("identity"):
                     identity = sess["identity"]
                     cookie = sess.get("cookie")
-                    if not (identity.get("image_url") or "").strip() and cookie:
+                    if (not (identity.get("image_url") or "").strip() and cookie
+                            and _identity_refresh_due()):
                         try:
                             fresh = account.fetch_identity(cookie)
                             if fresh and (fresh.get("image_url") or "").strip():
@@ -1663,7 +1851,7 @@ class Handler(BaseHTTPRequestHandler):
                              feed.seed_digest(taste))
         seed_kw = {"taste": taste, "seed_mode": seed_mode, "liked_urls": liked}
         if not refresh:
-            entry = _FEED_CACHE.get(key)
+            entry = _feed_cache_get(key)
             if entry and (time.time() - entry["ts"]) < _FEED_TTL:
                 # Serve the cached result instantly. If it's getting stale
                 # (older than an hour), kick a background daemon to rebuild
@@ -1727,16 +1915,31 @@ class Handler(BaseHTTPRequestHandler):
     # -- My Feed / following / supporters ----------------------------------- #
     def _api_myfeed(self, q: dict) -> None:
         """New releases from followed artists/labels (Bandcamp follows + local
-        follows), newest first. Cached 20 min; `?refresh=1` rebuilds."""
+        follows), newest first. Cached MYFEED_TTL (memory + disk); `?refresh=1`
+        rebuilds. `?stale_ok=1` (the periodic badge check) answers from a cache up
+        to MYFEED_STALE old at once and rebuilds it in the background only when it
+        is older than MYFEED_TTL — so the badge never makes a build by itself more
+        than once an hour, and never two at once."""
         if dig is None:
             return self._json({"ok": False, "error": "feed unavailable", "tracks": []})
         cookie, fan_id, _ = _session()
         days = _qint(q, "days", 45, 7, 120)
         refresh = (q.get("refresh", [""])[0] or "") in ("1", "true")
+        stale_ok = (q.get("stale_ok", [""])[0] or "") in ("1", "true")
         follows = self._resolve_local_follows(cookie)
         key = f"myfeed:{fan_id}:{days}:{len(follows)}"
-        data = _cached(key, 1200, lambda: dig.new_releases(
-            cookie, fan_id, follows, days=days, max_pages=10), refresh=refresh)
+
+        def build():
+            return dig.new_releases(cookie, fan_id, follows, days=days, max_pages=10)
+        data = None
+        if stale_ok and not refresh:
+            hit = _cache_peek(key, MYFEED_STALE)
+            if hit:
+                data = {**hit[1], "cached": True, "age_s": int(hit[0])}
+                if hit[0] > MYFEED_BADGE_REBUILD:
+                    _bg_rebuild(key, MYFEED_TTL, build, MYFEED_STALE)
+        if data is None:
+            data = _cached(key, MYFEED_TTL, build, refresh=refresh, persist=MYFEED_STALE)
         excl = STATE["exclusions"]
         if excl and data.get("ok"):
             data = {**data, "tracks": [t for t in data["tracks"] if not _excluded_track(t, excl)]}
@@ -1776,7 +1979,8 @@ class Handler(BaseHTTPRequestHandler):
                     "art_id": r.get("art_id"), "location": r.get("location"),
                     "source": "bandcamp"} for r in rows]}
             refresh = (q.get("refresh", [""])[0] or "") in ("1", "true")
-            bands = _cached(f"following:{fan_id}", 3600, build, refresh).get("bands") or []
+            bands = _cached(f"following:{fan_id}", 3600, build, refresh,
+                            persist=6 * 3600).get("bands") or []
         seen = {b["band_id"] for b in bands if b.get("band_id")}
         local = [{**f, "source": "local"} for f in STATE["follows"]
                  if not f.get("band_id") or f.get("band_id") not in seen]
@@ -1793,8 +1997,7 @@ class Handler(BaseHTTPRequestHandler):
             return tt, int(tid)
         url = _qstr(q, "url", maxlen=MAX_URL_LEN + 1)
         if url and _host_allowed(url):
-            info = _cached(f"rel:{url}", 86400, lambda: bot.album_tracks(
-                url, cookie=BROWSER.cookie_header or None))
+            info = _album_tracks(url)   # shared with /api/tracks (cached)
             if info.get("item_id"):
                 return info.get("item_type") or "a", int(info["item_id"])
         return None, None
@@ -1976,10 +2179,10 @@ class Handler(BaseHTTPRequestHandler):
             _log(f"bc_follow {band_id}: {e}")
             return self._json({"ok": False, "error": str(e)}, 502)
         if res.get("ok"):
-            with _CACHE_LOCK:
-                _CACHE.pop(f"following:{fan_id}", None)   # the follow list changed
-                for k in [k for k in _CACHE if k.startswith("myfeed")]:
-                    _CACHE.pop(k, None)
+            _cache_drop(f"following:{fan_id}")   # the follow list changed
+            _cache_drop("myfeed")
+            if api is not None:
+                api.drop_cached(api.FOLLOWING_BANDS_URL)
             if action == "unfollow":
                 with _STATE_LOCK:
                     before = len(STATE["follows"])
@@ -2309,6 +2512,8 @@ class Handler(BaseHTTPRequestHandler):
                 owned=owned, heard=heard, excluded=excluded,
                 session=session, seen=seen, hide=heard if hide_heard else (),
                 prefetch=True,
+                # the calls that open a visit share one request allowance (see find)
+                opening=True if _qstr(q, "open", maxlen=4) == "1" else None,
                 verify=_qint(q, "verify", 0, 0, 12),
                 verify_fn=lambda u: bot.release_free_status(
                     u, cookie=BROWSER.cookie_header or None),
